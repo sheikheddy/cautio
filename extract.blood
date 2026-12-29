@@ -266,15 +266,21 @@ priv fn is_pdf(data: [u8]) -> bool {
     data.len() >= 5 && data[0] == 37 && data[1] == 80 && data[2] == 68 && data[3] == 70 && data[4] == 45
 }
 
+priv fn run_pdftotext(path: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("pdftotext")
+    cmd.args = ["-q", path.clone(), "-"]
+    cmd.timeout_ns = 30000000000u64
+    if (try std.sys.Process.run_status(cmd)).ok() is .Some(r) && r.status is .Code { code: 0 } {
+        return normalize(r.stdout)
+    }
+    ""
+}
+
 priv fn page_text(folder: str, wget: str, names: Map<str, str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let file = local_file(folder, wget)?;
     if file != "" && is_pdf(prefix(file, 5)?) {
-        let cmd = std.sys.command("pdftotext");
-        cmd.args = ["-q", file.clone(), "-"];
-        cmd.timeout_ns = 30000000000;
-        if (try std.sys.Process.run_status(cmd)).ok() is .Some(result) {
-            if result.status is .Code { code: 0 } { return normalize(result.stdout); }
-        }
+        let pdf_text = run_pdftotext(file);
+        if pdf_text != "" { return pdf_text; }
     }
     for name in ["htmltotext.txt", "readability/content.txt", "mercury/content.txt", "output.html", wget.clone(), "singlefile.html"] {
         let path = local_file(folder, name)?;

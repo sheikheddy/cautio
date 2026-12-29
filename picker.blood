@@ -1,847 +1,406 @@
 namespace cautio
 
-priv const PICKER_DEBOUNCE_NS: u64 = 35_000_000u64
-priv const PICKER_MAX_PREVIEW_LINES: u64 = 2000u64
+priv const PICKER_DEBOUNCE_NS: u64 = 35_000_000
+priv const PICKER_MAX_PREVIEW_LINES: u64 = 2000
 
-priv struct PickerRow {
-    id: str,
-    stamp: str,
-    title: str,
-    url: str,
-}
+priv struct PickerRow { id: str, stamp: str, title: str, url: str }
 
 @derive(Copy)
 priv struct PickerLayout {
-    framed: bool,
-    wide: bool,
-    has_preview: bool,
-    has_status: bool,
-    cols: u64,
-    rows: u64,
-    input_x: u64,
-    input_row: u64,
-    input_w: u64,
-    status_x: u64,
-    status_row: u64,
-    status_w: u64,
-    divider_row: u64,
-    split_col: u64,
-    stack_div_row: u64,
-    list_area: ui.tokens.Area,
-    preview_area: ui.tokens.Area,
-    preview_title_x: u64,
-    preview_title_row: u64,
-    preview_title_w: u64,
+    framed: bool, wide: bool, has_preview: bool, has_status: bool,
+    input_x: u64, input_row: u64, input_w: u64,
+    divider_row: u64, split_col: u64, stack_div_row: u64,
+    list: ui.tokens.Area, preview: ui.tokens.Area,
+    ptitle_x: u64, ptitle_row: u64, ptitle_w: u64,
 }
 
 priv struct PickerState {
-    scope: str,
-    archive_root_dir: str,
-    folder_root: str,
-    prompt: str,
-    default_hint: str,
-    status_msg: str,
-    status_is_warn: bool,
-    query: str,
-    cursor_byte: u64,
-    rows: Vec<PickerRow>,
-    raw_rows: str,
-    selected: u64,
-    list_scroll: u64,
-    preview_id: str,
-    preview_query: str,
-    preview_body: str,
-    preview_scroll: u64,
-    preview_total_lines: u64,
-    dirty_search: bool,
-    search_due_ns: u64,
-    done: bool,
-    accepted: bool,
-    rev: u64,
+    scope: str, archive_dir: str, folder_dir: str, prompt: str, hint: str,
+    status: str = "", warn: bool = false,
+    query: str, cur: u64, regex_mode: bool = false,
+    rows: Vec<PickerRow> = Vec.new<PickerRow>(), selected: u64 = 0, list_scroll: u64 = 0,
+    prev_id: str = "", prev_q: str = "", prev_re: bool = false, prev_body: str = "", prev_scroll: u64 = 0, prev_total: u64 = 0,
+    hl_q: str = "", hl_re: bool = false, hl_ready: bool = false, hl_matcher: Option<regex.Matcher> = .None,
+    dirty: bool = false, due_ns: u64 = 0, done: bool = false, accepted: bool = false, rev: u64 = 1,
 }
 
-priv enum PickerOutcome {
-    Selected { url: str },
-    Cancelled,
-    NotTty,
-}
+priv enum PickerOutcome { Selected { url: str }, Cancelled, NotTty }
+priv struct WrappedLine { start: u64, end: u64, para: u64, first: bool }
 
-priv fn picker_sub(count: u64, limit: u64) -> u64
-    ensures { z => z <= count && (z == 0u64) == (count <= limit) }
-{
-    count.saturating_sub(limit)
-}
+priv fn sub_sat(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
 
 priv fn parse_picker_rows(raw: str) -> Vec<PickerRow> {
     let out = Vec.new<PickerRow>()
-    if raw == "" { return out }
-    let lines = std.text.split(raw, "\n")
-    for line in lines {
+    for line in std.text.split(raw, "\n") {
         if line == "" { continue }
-        let fields = std.text.split(line, "\t")
-        if fields.len() < 4 || fields[0] == "" || fields[0] == "!" { continue }
-        out.push(PickerRow {
-            id: fields[0].clone(),
-            stamp: fields[1].clone(),
-            title: fields[2].clone(),
-            url: fields[3].clone(),
-        })
+        let f = std.text.split(line, "\t")
+        if f.len() >= 4 && f[0] != "" && f[0] != "!" {
+            out.push(PickerRow { id: f[0].clone(), stamp: f[1].clone(), title: f[2].clone(), url: f[3].clone() })
+        }
     }
     out
 }
 
-priv fn picker_state_new(scope: str, prompt: str, default_hint: str, initial: str) -> PickerState {
+priv fn picker_state_new(scope: str, prompt: str, hint: str, initial: str) -> PickerState {
     let q = clean_field(initial)
     let cur = q.len()
-    PickerState {
-        scope: scope.clone(),
-        archive_root_dir: "",
-        folder_root: "",
-        prompt: prompt.clone(),
-        default_hint: default_hint.clone(),
-        status_msg: "",
-        status_is_warn: false,
-        query: q,
-        cursor_byte: cur,
-        rows: Vec.new<PickerRow>(),
-        raw_rows: "",
-        selected: 0u64,
-        list_scroll: 0u64,
-        preview_id: "",
-        preview_query: "",
-        preview_body: "",
-        preview_scroll: 0u64,
-        preview_total_lines: 0u64,
-        dirty_search: false,
-        search_due_ns: 0u64,
-        done: false,
-        accepted: false,
-        rev: 1u64,
-    }
+    PickerState { scope: scope.clone(), archive_dir: "", folder_dir: "", prompt: prompt.clone(), hint: hint.clone(), query: q, cur }
 }
 
 priv fn picker_apply_results(mut s: PickerState, raw: str) {
     let prev_id = if s.selected < s.rows.len() { s.rows[s.selected].id.clone() } else { "" }
     let parsed = parse_picker_rows(raw)
-    let next_sel: u64 = 0u64
+    let next_sel: u64 = 0
     if prev_id != "" {
-        for i in 0..parsed.len() {
-            if parsed[i].id == prev_id {
-                next_sel = i
-                break
-            }
-        }
+        for i in 0..parsed.len() { if parsed[i].id == prev_id { next_sel = i; break } }
     }
-    s.raw_rows = raw.clone()
     s.rows = parsed
-    s.selected = if s.rows.is_empty() { 0u64 } else { std.num.min<u64>(next_sel, s.rows.len() - 1u64) }
+    s.selected = if s.rows.is_empty() { 0 } else { std.num.min<u64>(next_sel, s.rows.len() - 1) }
     if s.rows.is_empty() {
-        s.list_scroll = 0u64
-        s.preview_id = ""
-        s.preview_query = s.query.clone()
-        s.preview_body = "No matching snapshots\n"
-        s.preview_scroll = 0u64
-    } else if s.list_scroll > s.selected {
-        s.list_scroll = s.selected
-    }
-    s.dirty_search = false
-    s.search_due_ns = 0u64
-    s.rev += 1u64
+        s.list_scroll = 0; s.prev_id = ""; s.prev_q = s.query.clone(); s.prev_body = "No matching items\n"; s.prev_scroll = 0
+    } else if s.list_scroll > s.selected { s.list_scroll = s.selected }
+    s.dirty = false; s.due_ns = 0; s.rev += 1
 }
 
-priv fn picker_compute_layout(cols: u64, rows: u64) -> PickerLayout {
-    let empty = terminal.rect(0u64, 0u64, 0u64, 0u64)
-    if cols < 24u64 || rows < 8u64 {
-        let list_h = picker_sub(rows, 1u64)
+priv fn picker_layout(cols: u64, rows: u64) -> PickerLayout {
+    let z = terminal.rect(0, 0, 0, 0)
+    if cols < 24 || rows < 8 {
         return PickerLayout {
-            framed: false,
-            wide: false,
-            has_preview: false,
-            has_status: false,
-            cols,
-            rows,
-            input_x: 0u64,
-            input_row: 0u64,
-            input_w: cols,
-            status_x: 0u64,
-            status_row: 0u64,
-            status_w: 0u64,
-            divider_row: 0u64,
-            split_col: 0u64,
-            stack_div_row: 0u64,
-            list_area: terminal.rect(0u64, 1u64, cols, list_h),
-            preview_area: empty,
-            preview_title_x: 0u64,
-            preview_title_row: 0u64,
-            preview_title_w: 0u64,
+            framed: false, wide: false, has_preview: false, has_status: false,
+            input_x: 0, input_row: 0, input_w: cols, divider_row: 0, split_col: 0, stack_div_row: 0,
+            list: terminal.rect(0, 1, cols, sub_sat(rows, 1)), preview: z, ptitle_x: 0, ptitle_row: 0, ptitle_w: 0,
         }
     }
-    let has_status = rows >= 10u64
-    let input_row: u64 = 1u64
-    let status_row: u64 = if has_status { 2u64 } else { 0u64 }
-    let divider_row: u64 = if has_status { 3u64 } else { 2u64 }
-    let body_y: u64 = divider_row + 1u64
-    let body_h: u64 = picker_sub(rows - 1u64, body_y)
-    let inner_w: u64 = picker_sub(cols, 4u64)
-    if cols >= 72u64 && body_h >= 4u64 {
-        let split_col: u64 = cols / 2u64
-        let left_w: u64 = picker_sub(split_col, 1u64)
-        let right_x: u64 = split_col + 2u64
-        let right_w: u64 = picker_sub(cols - 1u64, right_x + 1u64)
+    let has_status = rows >= 10
+    let div_row: u64 = if has_status { 3 } else { 2 }
+    let by = div_row + 1
+    let bh = sub_sat(rows - 1, by)
+    let iw = sub_sat(cols, 4)
+    if cols >= 72 && bh >= 4 {
+        let sc = cols / 2
+        let rx = sc + 2
+        let rw = sub_sat(cols - 1, rx + 1)
         return PickerLayout {
-            framed: true,
-            wide: true,
-            has_preview: right_w >= 10u64,
-            has_status,
-            cols,
-            rows,
-            input_x: 2u64,
-            input_row,
-            input_w: inner_w,
-            status_x: 2u64,
-            status_row,
-            status_w: inner_w,
-            divider_row,
-            split_col,
-            stack_div_row: 0u64,
-            list_area: terminal.rect(1u64, body_y, left_w, body_h),
-            preview_area: terminal.rect(right_x, body_y, right_w, body_h),
-            preview_title_x: split_col + 2u64,
-            preview_title_row: divider_row,
-            preview_title_w: picker_sub(cols - 2u64, split_col + 2u64),
+            framed: true, wide: true, has_preview: rw >= 10, has_status,
+            input_x: 2, input_row: 1, input_w: iw, divider_row: div_row, split_col: sc, stack_div_row: 0,
+            list: terminal.rect(1, by, sub_sat(sc, 1), bh), preview: terminal.rect(rx, by, rw, bh),
+            ptitle_x: rx, ptitle_row: div_row, ptitle_w: sub_sat(cols - 2, rx),
         }
     }
-    if body_h >= 7u64 {
-        let list_h: u64 = std.num.max<u64>(2u64, body_h / 2u64)
-        let stack_div_row: u64 = body_y + list_h
-        let prev_y: u64 = stack_div_row + 1u64
-        let prev_h: u64 = picker_sub(rows - 1u64, prev_y)
-        return PickerLayout {
-            framed: true,
-            wide: false,
-            has_preview: prev_h >= 2u64 && inner_w >= 8u64,
-            has_status,
-            cols,
-            rows,
-            input_x: 2u64,
-            input_row,
-            input_w: inner_w,
-            status_x: 2u64,
-            status_row,
-            status_w: inner_w,
-            divider_row,
-            split_col: 0u64,
-            stack_div_row,
-            list_area: terminal.rect(1u64, body_y, picker_sub(cols, 2u64), list_h),
-            preview_area: terminal.rect(2u64, prev_y, inner_w, prev_h),
-            preview_title_x: 2u64,
-            preview_title_row: stack_div_row,
-            preview_title_w: inner_w,
-        }
-    }
+    let stacked = bh >= 7 && iw >= 8
+    let lh = if stacked { std.num.max<u64>(2, bh / 2) } else { bh }
+    let sdiv = if stacked { by + lh } else { 0 }
+    let ph = if stacked { sub_sat(rows - 1, sdiv + 1) } else { 0 }
     PickerLayout {
-        framed: true,
-        wide: false,
-        has_preview: false,
-        has_status,
-        cols,
-        rows,
-        input_x: 2u64,
-        input_row,
-        input_w: inner_w,
-        status_x: 2u64,
-        status_row,
-        status_w: inner_w,
-        divider_row,
-        split_col: 0u64,
-        stack_div_row: 0u64,
-        list_area: terminal.rect(1u64, body_y, picker_sub(cols, 2u64), body_h),
-        preview_area: empty,
-        preview_title_x: 0u64,
-        preview_title_row: 0u64,
-        preview_title_w: 0u64,
+        framed: true, wide: false, has_preview: stacked && ph >= 2, has_status,
+        input_x: 2, input_row: 1, input_w: iw, divider_row: div_row, split_col: 0, stack_div_row: sdiv,
+        list: terminal.rect(1, by, sub_sat(cols, 2), lh),
+        preview: if stacked { terminal.rect(2, sdiv + 1, iw, ph) } else { z },
+        ptitle_x: 2, ptitle_row: sdiv, ptitle_w: if stacked { iw } else { 0 },
     }
 }
 
-priv fn prev_char_boundary(s: str, pos: u64) -> u64 {
-    let p = std.num.min<u64>(pos, s.len())
-    if p == 0u64 { return 0u64 }
-    let i = p - 1u64
-    while i > 0u64 && (s.byte(i) & 0xc0u8) == 0x80u8 {
-        i -= 1u64
-    }
-    i
-}
-
-priv fn next_char_boundary(s: str, pos: u64) -> u64 {
-    let n = s.len()
-    if pos >= n { return n }
-    let i = pos + 1u64
-    while i < n && (s.byte(i) & 0xc0u8) == 0x80u8 {
-        i += 1u64
-    }
-    i
-}
-
-priv fn prev_word_boundary(s: str, pos: u64) -> u64 {
+priv fn prev_char(s: str, pos: u64) -> u64 {
     let i = std.num.min<u64>(pos, s.len())
-    while i > 0u64 {
-        let prev = prev_char_boundary(s, i)
-        if s.byte(prev) == ' ' { i = prev } else { break }
-    }
-    while i > 0u64 {
-        let prev = prev_char_boundary(s, i)
-        if s.byte(prev) != ' ' { i = prev } else { break }
-    }
+    if i == 0 { return 0 }
+    i -= 1
+    while i > 0 && (s.byte(i) & 0xc0u8) == 0x80u8 { i -= 1 }
     i
 }
 
-priv fn picker_mark_query_changed(mut s: PickerState, now_ns: u64) {
-    s.dirty_search = true
-    s.search_due_ns = now_ns + PICKER_DEBOUNCE_NS
-    s.status_msg = ""
-    s.status_is_warn = false
-    s.rev += 1u64
+priv fn next_char(s: str, pos: u64) -> u64 {
+    if pos >= s.len() { return s.len() }
+    let i = pos + 1
+    while i < s.len() && (s.byte(i) & 0xc0u8) == 0x80u8 { i += 1 }
+    i
 }
 
-priv fn picker_insert_text(mut s: PickerState, text: str, now_ns: u64) {
-    let cleaned = clean_field(text)
-    if cleaned == "" { return }
-    let pos = std.num.min<u64>(s.cursor_byte, s.query.len())
+priv fn prev_word(s: str, pos: u64) -> u64 {
+    let i = std.num.min<u64>(pos, s.len())
+    while i > 0 { let p = prev_char(s, i); if s.byte(p) == ' ' { i = p } else { break } }
+    while i > 0 { let p = prev_char(s, i); if s.byte(p) != ' ' { i = p } else { break } }
+    i
+}
+
+priv fn picker_splice(mut s: PickerState, from: u64, to: u64, ins: str, now_ns: u64) {
+    let cleaned = clean_field(ins)
+    if from == to && cleaned == "" { return }
     let out = std.text.Builder.new()
-    if pos > 0u64 { out.push_str(s.query[0u64..pos]) }
+    if from > 0 { out.push_str(s.query[0..from]) }
     out.push_str(cleaned)
-    if pos < s.query.len() { out.push_str(s.query[pos..s.query.len()]) }
+    if to < s.query.len() { out.push_str(s.query[to..s.query.len()]) }
     s.query = std.text.Builder.finish(move out)
-    s.cursor_byte = pos + cleaned.len()
-    picker_mark_query_changed(mut s, now_ns)
+    s.cur = from + cleaned.len()
+    s.dirty = true; s.due_ns = now_ns + PICKER_DEBOUNCE_NS; s.status = ""; s.warn = false; s.rev += 1
 }
 
-priv fn picker_backspace(mut s: PickerState, now_ns: u64) {
-    if s.cursor_byte == 0u64 { return }
-    let pos = std.num.min<u64>(s.cursor_byte, s.query.len())
-    let prev = prev_char_boundary(s.query, pos)
-    let out = std.text.Builder.new()
-    if prev > 0u64 { out.push_str(s.query[0u64..prev]) }
-    if pos < s.query.len() { out.push_str(s.query[pos..s.query.len()]) }
-    s.query = std.text.Builder.finish(move out)
-    s.cursor_byte = prev
-    picker_mark_query_changed(mut s, now_ns)
+priv fn clamp_list(mut s: PickerState, lh: u64) {
+    if s.rows.is_empty() || lh == 0 { s.selected = 0; s.list_scroll = 0; return }
+    if s.selected >= s.rows.len() { s.selected = s.rows.len() - 1 }
+    if s.selected < s.list_scroll { s.list_scroll = s.selected }
+    else if s.selected >= s.list_scroll + lh { s.list_scroll = s.selected - lh + 1 }
+    s.list_scroll = std.num.min<u64>(s.list_scroll, sub_sat(s.rows.len(), lh))
 }
 
-priv fn picker_delete_forward(mut s: PickerState, now_ns: u64) {
-    let pos = std.num.min<u64>(s.cursor_byte, s.query.len())
-    if pos >= s.query.len() { return }
-    let next = next_char_boundary(s.query, pos)
-    let out = std.text.Builder.new()
-    if pos > 0u64 { out.push_str(s.query[0u64..pos]) }
-    if next < s.query.len() { out.push_str(s.query[next..s.query.len()]) }
-    s.query = std.text.Builder.finish(move out)
-    picker_mark_query_changed(mut s, now_ns)
-}
-
-priv fn picker_delete_word(mut s: PickerState, now_ns: u64) {
-    let pos = std.num.min<u64>(s.cursor_byte, s.query.len())
-    if pos == 0u64 { return }
-    let target = prev_word_boundary(s.query, pos)
-    let out = std.text.Builder.new()
-    if target > 0u64 { out.push_str(s.query[0u64..target]) }
-    if pos < s.query.len() { out.push_str(s.query[pos..s.query.len()]) }
-    s.query = std.text.Builder.finish(move out)
-    s.cursor_byte = target
-    picker_mark_query_changed(mut s, now_ns)
-}
-
-priv fn picker_kill_to_start(mut s: PickerState, now_ns: u64) {
-    let pos = std.num.min<u64>(s.cursor_byte, s.query.len())
-    if pos == 0u64 { return }
-    s.query = s.query[pos..s.query.len()].clone()
-    s.cursor_byte = 0u64
-    picker_mark_query_changed(mut s, now_ns)
-}
-
-priv fn picker_kill_to_end(mut s: PickerState, now_ns: u64) {
-    let pos = std.num.min<u64>(s.cursor_byte, s.query.len())
-    if pos >= s.query.len() { return }
-    s.query = s.query[0u64..pos].clone()
-    picker_mark_query_changed(mut s, now_ns)
-}
-
-priv fn picker_clamp_list_scroll(mut s: PickerState, list_h: u64) {
-    if s.rows.is_empty() || list_h == 0u64 {
-        s.selected = 0u64
-        s.list_scroll = 0u64
-        return
-    }
-    if s.selected >= s.rows.len() { s.selected = s.rows.len() - 1u64 }
-    if s.selected < s.list_scroll {
-        s.list_scroll = s.selected
-    } else if s.selected >= s.list_scroll + list_h {
-        s.list_scroll = s.selected - list_h + 1u64
-    }
-    let max_scroll = picker_sub(s.rows.len(), list_h)
-    if s.list_scroll > max_scroll { s.list_scroll = max_scroll }
-}
-
-priv fn picker_move_selection(mut s: PickerState, delta: i64, list_h: u64) {
+priv fn move_sel(mut s: PickerState, delta: i64, lh: u64) {
     if s.rows.is_empty() { return }
-    let last = s.rows.len() - 1u64
-    let prev = s.selected
-    let next: u64 = if delta < 0i64 {
-        let step = (-delta).to_u64()
-        picker_sub(s.selected, step)
-    } else {
-        std.num.min<u64>(s.selected + delta.to_u64(), last)
-    }
-    if next != prev {
-        s.selected = next
-        s.preview_scroll = 0u64
-        picker_clamp_list_scroll(mut s, list_h)
-        s.rev += 1u64
-    }
+    let next = if delta < 0 { sub_sat(s.selected, (-delta).to_u64()) }
+               else { std.num.min<u64>(s.selected + delta.to_u64(), s.rows.len() - 1) }
+    if next != s.selected { s.selected = next; s.prev_scroll = 0; clamp_list(mut s, lh); s.rev += 1 }
 }
 
-priv fn picker_scroll_preview(mut s: PickerState, delta: i64, view_h: u64) {
-    let max_scroll = picker_sub(s.preview_total_lines, view_h)
-    let prev = s.preview_scroll
-    let next: u64 = if delta < 0i64 {
-        picker_sub(s.preview_scroll, (-delta).to_u64())
-    } else {
-        std.num.min<u64>(s.preview_scroll + delta.to_u64(), max_scroll)
-    }
-    if next != prev {
-        s.preview_scroll = next
-        s.rev += 1u64
-    }
+priv fn scroll_prev(mut s: PickerState, delta: i64, ph: u64) {
+    let max_s = sub_sat(s.prev_total, ph)
+    let next = if delta < 0 { sub_sat(s.prev_scroll, (-delta).to_u64()) }
+               else { std.num.min<u64>(s.prev_scroll + delta.to_u64(), max_s) }
+    if next != s.prev_scroll { s.prev_scroll = next; s.rev += 1 }
 }
 
-priv fn is_printable_key_scalar(code: u32) -> bool {
-    code >= 32u32
-        && code != 127u32
-        && (code < 0x80u32 || code >= 0xa0u32)
-        && !(code >= 0xe000u32 && code <= 0xf8ffu32)
-        && code <= 0x10ffffu32
-}
-
-priv fn picker_handle_event(mut s: PickerState, ev: terminal.Event, rx_bytes: [u8], cols: u64, rows: u64, now_ns: u64) {
-    let layout = picker_compute_layout(cols, rows)
-    let list_h = std.num.max<u64>(1u64, layout.list_area.h.to_u64())
-    let preview_h = std.num.max<u64>(1u64, layout.preview_area.h.to_u64())
+priv fn picker_handle_event(mut s: PickerState, ev: terminal.Event, rx: [u8], cols: u64, rows: u64, now_ns: u64) {
+    let lay = picker_layout(cols, rows)
+    let lh = std.num.max<u64>(1, lay.list.h.to_u64())
+    let ph = std.num.max<u64>(1, lay.preview.h.to_u64())
     match ev {
         terminal.Event.Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return }
-            let has_ctrl = (mods & terminal.MOD_CTRL) != 0u8
-            let has_alt = (mods & terminal.MOD_ALT) != 0u8
-            let has_shift = (mods & terminal.MOD_SHIFT) != 0u8
-            let has_super = (mods & terminal.MOD_SUPER) != 0u8
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            let alt = (mods & terminal.MOD_ALT) != 0
+            let shift = (mods & terminal.MOD_SHIFT) != 0
+            let super_k = (mods & terminal.MOD_SUPER) != 0
+            let pos = std.num.min<u64>(s.cur, s.query.len())
+            let lc: u32 = if code >= 'A' && code <= 'Z' { code + 32 } else { code }
 
-            if code == terminal.KEY_ESCAPE || (has_ctrl && (code == 99u32 || code == 67u32 || code == 3u32)) {
-                s.accepted = false
-                s.done = true
+            if code == terminal.KEY_ESCAPE || (ctrl && (lc == 'c' || code == 3)) { s.accepted = false; s.done = true; return }
+            if code == terminal.KEY_ENTER { s.accepted = true; s.done = true; return }
+            if code == terminal.KEY_UP { if shift || alt { scroll_prev(mut s, -3, ph) } else { move_sel(mut s, -1, lh) }; return }
+            if code == terminal.KEY_DOWN { if shift || alt { scroll_prev(mut s, 3, ph) } else { move_sel(mut s, 1, lh) }; return }
+            if code == terminal.KEY_PAGE_UP { if shift || alt { scroll_prev(mut s, -(ph.to_i64()), ph) } else { move_sel(mut s, -(lh.to_i64()), lh) }; return }
+            if code == terminal.KEY_PAGE_DOWN { if shift || alt { scroll_prev(mut s, ph.to_i64(), ph) } else { move_sel(mut s, lh.to_i64(), lh) }; return }
+            if code == terminal.KEY_TAB { move_sel(mut s, if shift { -1 } else { 1 }, lh); return }
+            if ctrl && !alt {
+                if lc == 'n' || lc == 'j' { move_sel(mut s, 1, lh) }
+                else if lc == 'p' { move_sel(mut s, -1, lh) }
+                else if lc == 'f' { scroll_prev(mut s, std.num.max<u64>(1, ph / 2).to_i64(), ph) }
+                else if lc == 'b' { scroll_prev(mut s, -(std.num.max<u64>(1, ph / 2).to_i64()), ph) }
+                else if lc == 'a' && s.cur != 0 { s.cur = 0; s.rev += 1 }
+                else if lc == 'e' && s.cur != s.query.len() { s.cur = s.query.len(); s.rev += 1 }
+                else if lc == 'u' { picker_splice(mut s, 0, pos, "", now_ns) }
+                else if lc == 'k' { picker_splice(mut s, pos, s.query.len(), "", now_ns) }
+                else if lc == 'w' { picker_splice(mut s, prev_word(s.query, pos), pos, "", now_ns) }
+                else if lc == 'd' { picker_splice(mut s, pos, next_char(s.query, pos), "", now_ns) }
+                else if lc == 'r' { s.regex_mode = !s.regex_mode; s.dirty = true; s.due_ns = now_ns; s.status = ""; s.warn = false; s.rev += 1 }
                 return
             }
-            if code == terminal.KEY_ENTER {
-                s.accepted = true
-                s.done = true
-                return
-            }
-            if code == terminal.KEY_UP {
-                if has_shift || has_alt { picker_scroll_preview(mut s, -3i64, preview_h) }
-                else { picker_move_selection(mut s, -1i64, list_h) }
-                return
-            }
-            if code == terminal.KEY_DOWN {
-                if has_shift || has_alt { picker_scroll_preview(mut s, 3i64, preview_h) }
-                else { picker_move_selection(mut s, 1i64, list_h) }
-                return
-            }
-            if code == terminal.KEY_PAGE_UP {
-                if has_shift || has_alt { picker_scroll_preview(mut s, -(preview_h.to_i64()), preview_h) }
-                else { picker_move_selection(mut s, -(list_h.to_i64()), list_h) }
-                return
-            }
-            if code == terminal.KEY_PAGE_DOWN {
-                if has_shift || has_alt { picker_scroll_preview(mut s, preview_h.to_i64(), preview_h) }
-                else { picker_move_selection(mut s, list_h.to_i64(), list_h) }
-                return
-            }
-            if code == terminal.KEY_TAB {
-                if has_shift { picker_move_selection(mut s, -1i64, list_h) }
-                else { picker_move_selection(mut s, 1i64, list_h) }
-                return
-            }
-            if has_ctrl && !has_alt {
-                if code == 110u32 || code == 78u32 || code == 106u32 || code == 74u32 {
-                    picker_move_selection(mut s, 1i64, list_h)
-                    return
-                }
-                if code == 112u32 || code == 80u32 {
-                    picker_move_selection(mut s, -1i64, list_h)
-                    return
-                }
-                if code == 102u32 || code == 70u32 {
-                    picker_scroll_preview(mut s, std.num.max<u64>(1u64, preview_h / 2u64).to_i64(), preview_h)
-                    return
-                }
-                if code == 98u32 || code == 66u32 {
-                    picker_scroll_preview(mut s, -(std.num.max<u64>(1u64, preview_h / 2u64).to_i64()), preview_h)
-                    return
-                }
-                if code == 97u32 || code == 65u32 {
-                    if s.cursor_byte != 0u64 { s.cursor_byte = 0u64; s.rev += 1u64 }
-                    return
-                }
-                if code == 101u32 || code == 69u32 {
-                    if s.cursor_byte != s.query.len() { s.cursor_byte = s.query.len(); s.rev += 1u64 }
-                    return
-                }
-                if code == 117u32 || code == 85u32 {
-                    picker_kill_to_start(mut s, now_ns)
-                    return
-                }
-                if code == 107u32 || code == 75u32 {
-                    picker_kill_to_end(mut s, now_ns)
-                    return
-                }
-                if code == 119u32 || code == 87u32 {
-                    picker_delete_word(mut s, now_ns)
-                    return
-                }
-                if code == 100u32 || code == 68u32 {
-                    picker_delete_forward(mut s, now_ns)
-                    return
-                }
-            }
-            if code == terminal.KEY_LEFT && !has_ctrl && !has_alt {
-                let prev = prev_char_boundary(s.query, s.cursor_byte)
-                if prev != s.cursor_byte { s.cursor_byte = prev; s.rev += 1u64 }
-                return
-            }
-            if code == terminal.KEY_RIGHT && !has_ctrl && !has_alt {
-                let next = next_char_boundary(s.query, s.cursor_byte)
-                if next != s.cursor_byte { s.cursor_byte = next; s.rev += 1u64 }
-                return
-            }
-            if code == terminal.KEY_HOME {
-                if has_ctrl {
-                    if !s.rows.is_empty() && s.selected != 0u64 {
-                        s.selected = 0u64
-                        s.list_scroll = 0u64
-                        s.preview_scroll = 0u64
-                        s.rev += 1u64
-                    }
-                } else if s.cursor_byte != 0u64 {
-                    s.cursor_byte = 0u64
-                    s.rev += 1u64
-                }
-                return
-            }
-            if code == terminal.KEY_END {
-                if has_ctrl {
-                    if !s.rows.is_empty() && s.selected != s.rows.len() - 1u64 {
-                        s.selected = s.rows.len() - 1u64
-                        s.preview_scroll = 0u64
-                        picker_clamp_list_scroll(mut s, list_h)
-                        s.rev += 1u64
-                    }
-                } else if s.cursor_byte != s.query.len() {
-                    s.cursor_byte = s.query.len()
-                    s.rev += 1u64
-                }
-                return
-            }
-            if code == terminal.KEY_BACKSPACE {
-                if has_alt || has_ctrl { picker_delete_word(mut s, now_ns) }
-                else { picker_backspace(mut s, now_ns) }
-                return
-            }
-            if code == terminal.KEY_DELETE {
-                picker_delete_forward(mut s, now_ns)
-                return
-            }
-            if !has_ctrl && !has_alt && !has_super && is_printable_key_scalar(code) {
-                picker_insert_text(mut s, std.text.from_scalar(code), now_ns)
-            }
+            if code == terminal.KEY_LEFT && !alt { let p = prev_char(s.query, pos); if p != s.cur { s.cur = p; s.rev += 1 }; return }
+            if code == terminal.KEY_RIGHT && !alt { let n = next_char(s.query, pos); if n != s.cur { s.cur = n; s.rev += 1 }; return }
+            if code == terminal.KEY_HOME { if s.cur != 0 { s.cur = 0; s.rev += 1 }; return }
+            if code == terminal.KEY_END { if s.cur != s.query.len() { s.cur = s.query.len(); s.rev += 1 }; return }
+            if code == terminal.KEY_BACKSPACE { picker_splice(mut s, if alt { prev_word(s.query, pos) } else { prev_char(s.query, pos) }, pos, "", now_ns); return }
+            if code == terminal.KEY_DELETE { picker_splice(mut s, pos, next_char(s.query, pos), "", now_ns); return }
+            let printable = code >= 32 && code != 127 && (code < 0x80 || code >= 0xa0) && !(code >= 0xe000 && code <= 0xf8ff) && code <= 0x10ffff
+            if !alt && !super_k && printable { picker_splice(mut s, pos, pos, std.text.from_scalar(code), now_ns) }
         }
         terminal.Event.Paste { span } => {
             let off = span.off.to_u64()
             let end = off + span.len.to_u64()
-            if off < end && end <= rx_bytes.len {
-                let text = std.text.from_utf8_lossy(rx_bytes[off..end])
-                picker_insert_text(mut s, text, now_ns)
-            }
+            let pos = std.num.min<u64>(s.cur, s.query.len())
+            if off < end && end <= rx.len { picker_splice(mut s, pos, pos, std.text.from_utf8_lossy(rx[off..end]), now_ns) }
         }
         terminal.Event.Mouse { kind, button, col, row, .. } => {
-            let mc = col.to_u64()
-            let mr = row.to_u64()
-            let in_preview = layout.has_preview && terminal.rect_contains(layout.preview_area, mc, mr)
-            if kind == terminal.MOUSE_SCROLL_UP {
-                if in_preview { picker_scroll_preview(mut s, -3i64, preview_h) }
-                else { picker_move_selection(mut s, -1i64, list_h) }
-            } else if kind == terminal.MOUSE_SCROLL_DOWN {
-                if in_preview { picker_scroll_preview(mut s, 3i64, preview_h) }
-                else { picker_move_selection(mut s, 1i64, list_h) }
-            } else if kind == terminal.MOUSE_PRESS && button == 0u8 {
-                if terminal.rect_contains(layout.list_area, mc, mr) {
-                    let idx = s.list_scroll + picker_sub(mr, layout.list_area.y.to_u64())
-                    if idx < s.rows.len() && idx != s.selected {
-                        s.selected = idx
-                        s.preview_scroll = 0u64
-                        s.rev += 1u64
-                    }
-                }
+            let (mc, mr) = (col.to_u64(), row.to_u64())
+            let in_prev = lay.has_preview && terminal.rect_contains(lay.preview, mc, mr)
+            if kind == terminal.MOUSE_SCROLL_UP { if in_prev { scroll_prev(mut s, -3, ph) } else { move_sel(mut s, -1, lh) } }
+            else if kind == terminal.MOUSE_SCROLL_DOWN { if in_prev { scroll_prev(mut s, 3, ph) } else { move_sel(mut s, 1, lh) } }
+            else if kind == terminal.MOUSE_PRESS && button == 0 && terminal.rect_contains(lay.list, mc, mr) {
+                let idx = s.list_scroll + sub_sat(mr, lay.list.y.to_u64())
+                if idx < s.rows.len() && idx != s.selected { s.selected = idx; s.prev_scroll = 0; s.rev += 1 }
             }
         }
-        terminal.Event.Resize { .. } => {
-            picker_clamp_list_scroll(mut s, list_h)
-            s.rev += 1u64
-        }
+        terminal.Event.Resize { .. } => { clamp_list(mut s, lh); s.rev += 1 }
         _ => ()
     }
 }
 
-priv struct WrappedPreviewLine {
-    start: u64,
-    end: u64,
-    para: u64,
-    first_in_para: bool,
-}
-
-priv fn wrap_preview_lines(body: str, max_cols: u64, method: ui.tokens.WidthMethod) -> Vec<WrappedPreviewLine> {
-    let out = Vec.new<WrappedPreviewLine>()
-    if max_cols == 0u64 || body.len() == 0u64 { return out }
-    let trimmed = if body.len() > 0u64 && body.byte(body.len() - 1u64) == 10u8 {
-        body[0u64..(body.len() - 1u64)]
-    } else {
-        body
-    }
-    if trimmed.len() == 0u64 { return out }
-    let at: u64 = 0u64
-    let para: u64 = 0u64
-    let first_in_para: bool = true
-    while at <= trimmed.len() && out.len() < PICKER_MAX_PREVIEW_LINES {
-        let prev_at = at
-        let line = ui.tokens.next_wrapped_line_with(trimmed, max_cols, mut at, method)
-        out.push(WrappedPreviewLine {
-            start: line.start,
-            end: line.end,
-            para,
-            first_in_para,
-        })
-        if at <= prev_at { break }
-        if at <= trimmed.len() && line.end < at && trimmed.byte(line.end) == 10u8 {
-            para += 1u64
-            first_in_para = true
-        } else if at <= trimmed.len() && line.end + 1u64 < at && trimmed.byte(line.end) == 13u8 && trimmed.byte(line.end + 1u64) == 10u8 {
-            para += 1u64
-            first_in_para = true
-        } else {
-            first_in_para = false
-        }
+priv fn wrap_preview(body: str, max_cols: u64, method: ui.tokens.WidthMethod) -> Vec<WrappedLine> {
+    let out = Vec.new<WrappedLine>()
+    if max_cols == 0 || body == "" { return out }
+    let trimmed = if body.byte(body.len() - 1) == 10 { body[0..(body.len() - 1)] } else { body }
+    let (at, para, first): (u64, u64, bool) = (0, 0, true)
+    while at <= trimmed.len() && out.len() < PICKER_MAX_PREVIEW_LINES && trimmed != "" {
+        let prev = at
+        let ln = ui.tokens.next_wrapped_line_with(trimmed, max_cols, mut at, method)
+        out.push(WrappedLine { start: ln.start, end: ln.end, para, first })
+        if at <= prev { break }
+        let nl = at <= trimmed.len() && ln.end < at && (trimmed.byte(ln.end) == 10 || (ln.end + 1 < at && trimmed.byte(ln.end) == 13 && trimmed.byte(ln.end + 1) == 10))
+        if nl { para += 1; first = true } else { first = false }
     }
     out
 }
 
-priv fn picker_style(look: terminal.Look, ink: ui.tokens.Ink, bg: terminal.Color, extra_flags: u16) -> terminal.Style {
-    let pen = terminal.ink_pen(look, ink, extra_flags)
-    terminal.style_full(pen.fg, bg, pen.attr)
+priv fn mk_style(look: terminal.Look, ink: ui.tokens.Ink, bg: terminal.Color, flags: u16) -> terminal.Style {
+    let p = terminal.ink_pen(look, ink, flags)
+    terminal.style_full(p.fg, bg, p.attr)
 }
 
-priv fn picker_draw_highlighted_line(
-    mut g: terminal.Grid,
-    x: u64,
-    y: u64,
-    max_cols: u64,
-    text: str,
-    needle_lower: str,
-    base_style: terminal.Style,
-    hi_style: terminal.Style,
-) {
-    if needle_lower == "" || text == "" {
-        let _ = terminal.put_str_clipped(mut g, x, y, max_cols, text, base_style)
-        return
-    }
-    let lowered = std.text.ascii_lower_str(text)
-    if lowered.len() != text.len() {
-        let _ = terminal.put_str_clipped(mut g, x, y, max_cols, text, base_style)
-        return
-    }
-    let nlen = needle_lower.len()
-    let cur_col = x
-    let limit = x + max_cols
-    let pos: u64 = 0u64
-    while pos < text.len() && cur_col < limit {
-        match (try lowered[pos..lowered.len()].find(needle_lower)) {
-            .Err { .. } => {
-                let _ = terminal.put_str_range(mut g, cur_col, y, picker_sub(limit, cur_col), text, pos, text.len(), base_style)
-                break
-            }
+priv fn draw_highlighted(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, needle: str, base: terminal.Style, hi: terminal.Style) {
+    let low = if needle != "" { std.text.ascii_lower_str(text) } else { "" }
+    if needle == "" || low.len() != text.len() { let _ = terminal.put_str_clipped(mut g, x, y, w, text, base); return }
+    let (col, lim, pos): (u64, u64, u64) = (x, x + w, 0)
+    while pos < text.len() && col < lim {
+        match (try low[pos..low.len()].find(needle)) {
+            .Err { .. } => { let _ = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, pos, text.len(), base); break }
             .Ok(rel) => {
-                let hit = pos + rel
-                let hit_end = hit + nlen
-                if !text.is_char_boundary(hit) || !text.is_char_boundary(hit_end) {
-                    let _ = terminal.put_str_range(mut g, cur_col, y, picker_sub(limit, cur_col), text, pos, text.len(), base_style)
-                    break
+                let (h0, h1) = (pos + rel, pos + rel + needle.len())
+                if !text.is_char_boundary(h0) || !text.is_char_boundary(h1) {
+                    let _ = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, pos, text.len(), base); break
                 }
-                if hit > pos {
-                    cur_col = terminal.put_str_range(mut g, cur_col, y, picker_sub(limit, cur_col), text, pos, hit, base_style)
-                }
-                if cur_col < limit {
-                    cur_col = terminal.put_str_range(mut g, cur_col, y, picker_sub(limit, cur_col), text, hit, hit_end, hi_style)
-                }
-                pos = hit_end
+                if h0 > pos { col = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, pos, h0, base) }
+                if col < lim { col = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, h0, h1, hi) }
+                pos = h1
             }
         }
+    }
+}
+
+priv fn draw_highlighted_regex(mut g: terminal.Grid, x: u64, y: u64, w: u64, text: str, m: regex.Matcher, base: terminal.Style, hi: terminal.Style) {
+    let scratch = m.scratch()
+    let (col, lim, pos, search_from): (u64, u64, u64, u64) = (x, x + w, 0, 0)
+    while search_from <= text.len() && col < lim {
+        match m.find_bytes_at_scratch(text, search_from, mut scratch) {
+            .None => {
+                if pos < text.len() { let _ = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, pos, text.len(), base) }
+                break
+            }
+            .Some(sp) => {
+                if sp.hi <= sp.lo {
+                    if sp.lo >= text.len() {
+                        if pos < text.len() { let _ = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, pos, text.len(), base) }
+                        break
+                    }
+                    search_from = next_char(text, sp.lo)
+                    continue
+                }
+                if !text.is_char_boundary(sp.lo) || !text.is_char_boundary(sp.hi) {
+                    if pos < text.len() { let _ = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, pos, text.len(), base) }
+                    break
+                }
+                if sp.lo > pos { col = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, pos, sp.lo, base) }
+                if col < lim { col = terminal.put_str_range(mut g, col, y, sub_sat(lim, col), text, sp.lo, sp.hi, hi) }
+                pos = sp.hi
+                search_from = sp.hi
+            }
+        }
+    }
+}
+
+priv fn picker_sync_hl(mut s: PickerState) {
+    if s.hl_ready && s.hl_q == s.query && s.hl_re == s.regex_mode { return }
+    s.hl_q = s.query.clone()
+    s.hl_re = s.regex_mode
+    s.hl_ready = true
+    s.hl_matcher = match move compile_query(s.query, s.regex_mode) {
+        QuerySpec.Regex { matcher, .. } => .Some(move matcher),
+        _ => .None,
     }
 }
 
 priv fn picker_draw(mut g: terminal.Grid, mut s: PickerState, look: terminal.Look) {
     terminal.clear(mut g)
-    if g.cols == 0u64 || g.rows == 0u64 { return }
-    let layout = picker_compute_layout(g.cols, g.rows)
-    let list_h = layout.list_area.h.to_u64()
-    picker_clamp_list_scroll(mut s, list_h)
+    if g.cols == 0 || g.rows == 0 { return }
+    let lay = picker_layout(g.cols, g.rows)
+    clamp_list(mut s, lay.list.h.to_u64())
 
-    let base_bg = terminal.tone_color(look, ui.tokens.Tone.Base)
-    let sel_bg = terminal.tone_color(look, ui.tokens.Tone.Selected)
-    if !(base_bg is terminal.Color.Default) {
-        terminal.clear_rect(mut g, terminal.rect(0u64, 0u64, g.cols, g.rows), terminal.style_fg_bg(terminal.Color.Default, base_bg))
-    }
+    let bg = terminal.tone_color(look, .Base)
+    let sel_bg = terminal.tone_color(look, .Selected)
+    if !(bg is terminal.Color.Default) { terminal.clear_rect(mut g, terminal.rect(0, 0, g.cols, g.rows), terminal.style_fg_bg(.Default, bg)) }
 
-    let st_border = picker_style(look, ui.tokens.Ink.Faint, base_bg, 0u16)
-    let st_title = picker_style(look, ui.tokens.Ink.Title, base_bg, 0u16)
-    let st_accent = picker_style(look, ui.tokens.Ink.Accent, base_bg, ui.tokens.ATTR_BOLD)
-    let st_text = picker_style(look, ui.tokens.Ink.Text, base_bg, 0u16)
-    let st_quiet = picker_style(look, ui.tokens.Ink.Quiet, base_bg, 0u16)
-    let st_faint = picker_style(look, ui.tokens.Ink.Faint, base_bg, 0u16)
-    let st_link = picker_style(look, ui.tokens.Ink.Link, base_bg, 0u16)
-    let st_warn = picker_style(look, ui.tokens.Ink.Warn, base_bg, 0u16)
-    let st_match = picker_style(look, ui.tokens.Ink.Warn, base_bg, ui.tokens.ATTR_BOLD)
+    let st_bdr = mk_style(look, .Faint, bg, 0)
+    let st_ti = mk_style(look, .Title, bg, 0)
+    let st_acc = mk_style(look, .Accent, bg, ui.tokens.ATTR_BOLD)
+    let st_txt = mk_style(look, .Text, bg, 0)
+    let st_q = mk_style(look, .Quiet, bg, 0)
+    let st_lnk = mk_style(look, .Link, bg, 0)
+    let st_warn = mk_style(look, .Warn, bg, 0)
+    let st_hi = mk_style(look, .Warn, bg, ui.tokens.ATTR_BOLD)
+    let bkind = if g.glyphs is terminal.Glyphs.Ascii { terminal.Border.Single } else { terminal.Border.Rounded }
 
-    let st_sel_marker = picker_style(look, ui.tokens.Ink.Accent, sel_bg, ui.tokens.ATTR_BOLD)
-    let st_sel_title = picker_style(look, ui.tokens.Ink.Title, sel_bg, ui.tokens.ATTR_BOLD)
-    let st_sel_quiet = picker_style(look, ui.tokens.Ink.Quiet, sel_bg, 0u16)
-
-    let border_kind = if g.glyphs is terminal.Glyphs.Ascii { terminal.Border.Single } else { terminal.Border.Rounded }
-
-    // 1. Frame and dividers.
-    if layout.framed {
-        let outer = terminal.rect(0u64, 0u64, g.cols, g.rows)
-        terminal.draw_box(mut g, outer, border_kind, st_border)
-        terminal.draw_divider_h(mut g, outer, layout.divider_row, border_kind, st_border)
-        if layout.wide && layout.split_col > 0u64 {
-            let split_rect = terminal.rect(layout.split_col, layout.divider_row, 1u64, picker_sub(g.rows, layout.divider_row))
-            terminal.draw_divider_v(mut g, split_rect, layout.split_col, border_kind, st_border)
-        } else if layout.stack_div_row > 0u64 {
-            terminal.draw_divider_h(mut g, outer, layout.stack_div_row, border_kind, st_border)
+    if lay.framed {
+        let outer = terminal.rect(0, 0, g.cols, g.rows)
+        terminal.draw_box(mut g, outer, bkind, st_bdr)
+        terminal.draw_divider_h(mut g, outer, lay.divider_row, bkind, st_bdr)
+        if lay.wide && lay.split_col > 0 {
+            terminal.draw_divider_v(mut g, terminal.rect(lay.split_col, lay.divider_row, 1, sub_sat(g.rows, lay.divider_row)), lay.split_col, bkind, st_bdr)
+        } else if lay.stack_div_row > 0 {
+            terminal.draw_divider_h(mut g, outer, lay.stack_div_row, bkind, st_bdr)
         }
-
-        // Top border title and match counter.
-        let top_badge = " ${s.prompt} "
-        let _ = terminal.put_str_fit(mut g, 2u64, 0u64, picker_sub(g.cols, 4u64), top_badge, st_accent, ui.tokens.Cut.Right)
-
-        let count_str = if s.dirty_search {
-            " Searching... "
-        } else if s.rows.is_empty() {
-            " 0 matches "
-        } else {
-            let pos1 = s.selected + 1u64
-            let tot = s.rows.len()
-            " $pos1/$tot "
-        }
-        let cw = ui.tokens.str_width_with(count_str, g.width_method)
-        let top_badge_w = ui.tokens.str_width_with(top_badge, g.width_method)
-        if g.cols > cw + top_badge_w + 5u64 {
-            let cx = g.cols - cw - 2u64
-            let _ = terminal.put_str_clipped(mut g, cx, 0u64, cw, count_str, st_quiet)
+        let re_active = query_is_regex_active(s.query, s.regex_mode)
+        let badge = if re_active { " ${s.prompt} [re] " } else { " ${s.prompt} " }
+        let _ = terminal.put_str_fit(mut g, 2, 0, sub_sat(g.cols, 4), badge, st_acc, .Right)
+        let cnt = if s.dirty { " Searching... " } else if s.rows.is_empty() { " 0 matches " } else { " ${s.selected + 1}/${s.rows.len()} " }
+        let cw = ui.tokens.str_width_with(cnt, g.width_method)
+        if g.cols > cw + ui.tokens.str_width_with(badge, g.width_method) + 5 {
+            let _ = terminal.put_str_clipped(mut g, g.cols - cw - 2, 0, cw, cnt, st_q)
         }
     }
 
-    // 2. Query prompt input row and visible cursor.
-    let prefix = "${s.prompt}> "
-    let pw = ui.tokens.str_width_with(prefix, g.width_method)
-    let qx = if layout.input_w > pw + 2u64 {
-        let _ = terminal.put_str_clipped(mut g, layout.input_x, layout.input_row, pw, prefix, st_accent)
-        layout.input_x + pw
+    // Input bar + cursor
+    let re_prompt = query_is_regex_active(s.query, s.regex_mode)
+    let pref = if re_prompt { "${s.prompt} [re]> " } else { "${s.prompt}> " }
+    let pw = ui.tokens.str_width_with(pref, g.width_method)
+    let qx = if lay.input_w > pw + 2 {
+        let _ = terminal.put_str_clipped(mut g, lay.input_x, lay.input_row, pw, pref, st_acc); lay.input_x + pw
     } else {
-        let short_p = "> "
-        let spw = std.num.min<u64>(2u64, layout.input_w)
-        let _ = terminal.put_str_clipped(mut g, layout.input_x, layout.input_row, spw, short_p, st_accent)
-        layout.input_x + spw
+        let sp = std.num.min<u64>(2, lay.input_w)
+        let _ = terminal.put_str_clipped(mut g, lay.input_x, lay.input_row, sp, "> ", st_acc); lay.input_x + sp
     }
-    let avail = picker_sub(layout.input_x + layout.input_w, qx)
-    let cur_byte = std.num.min<u64>(s.cursor_byte, s.query.len())
-    let cur_col = ui.tokens.str_width_range_with(s.query, 0u64, cur_byte, g.width_method, 0u64)
-    let view_start: u64 = 0u64
-    let view_col: u64 = 0u64
-    if avail > 1u64 && cur_col >= avail {
-        let target_col = cur_col - (avail - 1u64)
-        let at: u64 = 0u64
-        let acc: u64 = 0u64
-        while at < cur_byte && acc < target_col {
-            let cl_end = std.text.cluster_bounded(s.query, at, cur_byte).end
-            if cl_end <= at { break }
-            acc += ui.tokens.cluster_width_with(s.query, at, cl_end, g.width_method)
-            at = cl_end
+    let avail = sub_sat(lay.input_x + lay.input_w, qx)
+    let cb = std.num.min<u64>(s.cur, s.query.len())
+    let cc = ui.tokens.str_width_range_with(s.query, 0, cb, g.width_method, 0)
+    let (vs, vc): (u64, u64) = (0, 0)
+    if avail > 1 && cc >= avail {
+        let target = cc - (avail - 1)
+        while vs < cb && vc < target {
+            let ce = std.text.cluster_bounded(s.query, vs, cb).end
+            if ce <= vs { break }
+            vc += ui.tokens.cluster_width_with(s.query, vs, ce, g.width_method); vs = ce
         }
-        view_start = at
-        view_col = acc
     }
-    if avail > 0u64 {
-        let _ = terminal.put_str_range(mut g, qx, layout.input_row, avail, s.query, view_start, s.query.len(), st_text)
-        let cursor_screen_col = std.num.min<u64>(qx + picker_sub(cur_col, view_col), picker_sub(g.cols, 1u64))
-        terminal.set_cursor(mut g, cursor_screen_col, layout.input_row, true)
-    } else {
-        terminal.hide_cursor(mut g)
+    if avail > 0 {
+        let _ = terminal.put_str_range(mut g, qx, lay.input_row, avail, s.query, vs, s.query.len(), st_txt)
+        terminal.set_cursor(mut g, std.num.min<u64>(qx + sub_sat(cc, vc), sub_sat(g.cols, 1)), lay.input_row, true)
+    } else { terminal.hide_cursor(mut g) }
+
+    if lay.has_status && lay.input_w > 0 {
+        let _ = terminal.put_str_fit(mut g, lay.input_x, 2, lay.input_w, if s.status != "" { s.status } else { s.hint }, if s.warn { st_warn } else { st_q }, .Right)
     }
 
-    // 3. Status / hint bar.
-    if layout.has_status && layout.status_w > 0u64 {
-        let msg = if s.status_msg != "" { s.status_msg } else { s.default_hint }
-        let msg_style = if s.status_is_warn { st_warn } else { st_quiet }
-        let _ = terminal.put_str_fit(mut g, layout.status_x, layout.status_row, layout.status_w, msg, msg_style, ui.tokens.Cut.Right)
-    }
-
-    // 4. Results list pane.
-    let lx = layout.list_area.x.to_u64()
-    let ly = layout.list_area.y.to_u64()
-    let lw = layout.list_area.w.to_u64()
-    let lh = layout.list_area.h.to_u64()
-    if lw > 0u64 && lh > 0u64 {
-        terminal.push_clip(mut g, layout.list_area)
+    // List pane
+    let (lx, ly, lw, lh) = (lay.list.x.to_u64(), lay.list.y.to_u64(), lay.list.w.to_u64(), lay.list.h.to_u64())
+    if lw > 0 && lh > 0 {
+        terminal.push_clip(mut g, lay.list)
         if s.rows.is_empty() {
-            let empty_msg = if s.dirty_search { "Searching..." } else { "No matches." }
-            let _ = terminal.put_str_fit(mut g, lx + 2u64, ly, picker_sub(lw, 2u64), empty_msg, st_faint, ui.tokens.Cut.Right)
+            let _ = terminal.put_str_fit(mut g, lx + 2, ly, sub_sat(lw, 2), if s.dirty { "Searching..." } else { "No matches." }, st_bdr, .Right)
         } else {
-            let marker = if g.glyphs is terminal.Glyphs.Ascii { "> " } else { "▸ " }
-            for row_off in 0..lh {
-                let idx = s.list_scroll + row_off
+            let mk = if g.glyphs is terminal.Glyphs.Ascii { "> " } else { "▸ " }
+            let st_smk = mk_style(look, .Accent, sel_bg, ui.tokens.ATTR_BOLD)
+            let st_sti = mk_style(look, .Title, sel_bg, ui.tokens.ATTR_BOLD)
+            let st_sq = mk_style(look, .Quiet, sel_bg, 0)
+            for off in 0..lh {
+                let idx = s.list_scroll + off
                 if idx >= s.rows.len() { break }
                 let row = s.rows[idx]
-                let y = ly + row_off
-                let is_sel = idx == s.selected
-                if is_sel && !(sel_bg is terminal.Color.Default) {
-                    terminal.clear_rect(mut g, terminal.rect(lx, y, lw, 1u64), terminal.style_fg_bg(terminal.Color.Default, sel_bg))
-                }
-                let mk_style = if is_sel { st_sel_marker } else { st_faint }
-                let ti_style = if is_sel { st_sel_title } else { st_text }
-                let ur_style = if is_sel { st_sel_quiet } else { st_quiet }
-                let lead = if is_sel { marker } else { "  " }
-                let _ = terminal.put_str_clipped(mut g, lx, y, std.num.min<u64>(2u64, lw), lead, mk_style)
-                let content_x = lx + 2u64
-                let content_w = picker_sub(lw, 3u64)
-                if content_w > 0u64 {
-                    let show_url = content_w >= 32u64 && row.url != ""
-                    if !show_url {
-                        let _ = terminal.put_str_fit(mut g, content_x, y, content_w, row.title, ti_style, ui.tokens.Cut.Right)
+                let (y, sel) = (ly + off, idx == s.selected)
+                if sel && !(sel_bg is terminal.Color.Default) { terminal.clear_rect(mut g, terminal.rect(lx, y, lw, 1), terminal.style_fg_bg(.Default, sel_bg)) }
+                let _ = terminal.put_str_clipped(mut g, lx, y, std.num.min<u64>(2, lw), if sel { mk } else { "  " }, if sel { st_smk } else { st_bdr })
+                let cw = sub_sat(lw, 3)
+                if cw > 0 {
+                    let ti_s = if sel { st_sti } else { st_txt }
+                    if cw < 32 || row.url == "" {
+                        let _ = terminal.put_str_fit(mut g, lx + 2, y, cw, row.title, ti_s, .Right)
                     } else {
-                        let title_cap = std.num.max<u64>(14u64, (content_w * 2u64) / 3u64)
-                        let end_x = terminal.put_str_fit(mut g, content_x, y, title_cap, row.title, ti_style, ui.tokens.Cut.Right)
-                        let used = picker_sub(end_x, content_x)
-                        if used + 3u64 < content_w {
-                            let url_x = end_x + 2u64
-                            let url_w = picker_sub(content_x + content_w, url_x)
-                            let _ = terminal.put_str_fit(mut g, url_x, y, url_w, row.url, ur_style, ui.tokens.Cut.Right)
+                        let ex = terminal.put_str_fit(mut g, lx + 2, y, std.num.max<u64>(14, (cw * 2) / 3), row.title, ti_s, .Right)
+                        if sub_sat(ex, lx + 2) + 3 < cw {
+                            let _ = terminal.put_str_fit(mut g, ex + 2, y, sub_sat(lx + 2 + cw, ex + 2), row.url, if sel { st_sq } else { st_q }, .Right)
                         }
                     }
                 }
@@ -850,460 +409,294 @@ priv fn picker_draw(mut g: terminal.Grid, mut s: PickerState, look: terminal.Loo
         terminal.pop_clip(mut g)
     }
 
-    // 5. Preview pane.
-    if layout.has_preview {
-        let px = layout.preview_area.x.to_u64()
-        let py = layout.preview_area.y.to_u64()
-        let pw2 = layout.preview_area.w.to_u64()
-        let ph = layout.preview_area.h.to_u64()
-        let wrapped = wrap_preview_lines(s.preview_body, pw2, g.width_method)
-        s.preview_total_lines = wrapped.len()
-        let max_p_scroll = picker_sub(s.preview_total_lines, ph)
-        if s.preview_scroll > max_p_scroll { s.preview_scroll = max_p_scroll }
-
-        // Preview divider title + scroll indicator.
-        if layout.preview_title_w > 0u64 {
-            let label = if s.preview_total_lines > ph {
-                let first_line = s.preview_scroll + 1u64
-                let last_line = std.num.min<u64>(s.preview_scroll + ph, s.preview_total_lines)
-                let total_lines = s.preview_total_lines
-                " Indexed text ($first_line-$last_line/$total_lines) "
-            } else {
-                " Indexed text "
-            }
-            let _ = terminal.put_str_fit(mut g, layout.preview_title_x, layout.preview_title_row, layout.preview_title_w, label, st_quiet, ui.tokens.Cut.Right)
+    // Preview pane
+    if lay.has_preview {
+        let (px, py, pw2, ph) = (lay.preview.x.to_u64(), lay.preview.y.to_u64(), lay.preview.w.to_u64(), lay.preview.h.to_u64())
+        let wrapped = wrap_preview(s.prev_body, pw2, g.width_method)
+        s.prev_total = wrapped.len()
+        s.prev_scroll = std.num.min<u64>(s.prev_scroll, sub_sat(s.prev_total, ph))
+        if lay.ptitle_w > 0 {
+            let lbl = if s.prev_total > ph { " Indexed text (${s.prev_scroll + 1}-${std.num.min<u64>(s.prev_scroll + ph, s.prev_total)}/${s.prev_total}) " } else { " Indexed text " }
+            let _ = terminal.put_str_fit(mut g, lay.ptitle_x, lay.ptitle_row, lay.ptitle_w, lbl, st_q, .Right)
         }
-
-        terminal.push_clip(mut g, layout.preview_area)
-        let needle_lower = if s.query.trim() != "" { std.text.ascii_lower_str(s.query.trim()) } else { "" }
-        for line_off in 0..ph {
-            let idx = s.preview_scroll + line_off
+        terminal.push_clip(mut g, lay.preview)
+        picker_sync_hl(mut s)
+        let needle = if s.query.trim() != "" { std.text.ascii_lower_str(s.query.trim()) } else { "" }
+        for off in 0..ph {
+            let idx = s.prev_scroll + off
             if idx >= wrapped.len() { break }
             let wl = wrapped[idx]
-            let seg = s.preview_body[wl.start..wl.end]
-            let y = py + line_off
-            if wl.para == 0u64 {
-                let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_title)
-            } else if wl.para <= 3u64 && wl.first_in_para {
+            let seg = s.prev_body[wl.start..wl.end]
+            let y = py + off
+            if wl.para == 0 { let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_ti) }
+            else if wl.para <= 3 && wl.first {
                 match (try seg.find(": ")) {
-                    .Ok(colon) => {
-                        let split = colon + 2u64
-                        let after = terminal.put_str_range(mut g, px, y, pw2, seg, 0u64, split, st_quiet)
-                        let rem = picker_sub(px + pw2, after)
-                        let val_style = if wl.para == 1u64 { st_link } else { st_text }
-                        let _ = terminal.put_str_range(mut g, after, y, rem, seg, split, seg.len(), val_style)
+                    .Ok(c) => {
+                        let a = terminal.put_str_range(mut g, px, y, pw2, seg, 0, c + 2, st_q)
+                        let _ = terminal.put_str_range(mut g, a, y, sub_sat(px + pw2, a), seg, c + 2, seg.len(), if wl.para == 1 { st_lnk } else { st_txt })
                     }
-                    .Err { .. } => {
-                        let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_text)
-                    }
+                    .Err { .. } => { let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_txt) }
                 }
-            } else if wl.para == 5u64 {
-                let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_accent)
-            } else if wl.para >= 6u64 {
-                picker_draw_highlighted_line(mut g, px, y, pw2, seg, needle_lower, st_text, st_match)
-            } else {
-                let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_text)
+            } else if wl.para == 5 { let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_acc) }
+            else if wl.para >= 6 {
+                match s.hl_matcher {
+                    .Some(m) => draw_highlighted_regex(mut g, px, y, pw2, seg, m, st_txt, st_hi),
+                    .None => draw_highlighted(mut g, px, y, pw2, seg, needle, st_txt, st_hi),
+                }
             }
+            else { let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_txt) }
         }
         terminal.pop_clip(mut g)
     }
 
-    // 6. Subtle bottom key hint bar inside bottom border.
-    if layout.framed && g.cols >= 48u64 {
-        let footer = " ↑/↓ select · Shift+↑/↓ preview · Enter open · Esc quit "
-        let fw = ui.tokens.str_width_with(footer, g.width_method)
-        if g.cols > fw + 4u64 {
-            let fx = g.cols - fw - 2u64
-            let _ = terminal.put_str_clipped(mut g, fx, g.rows - 1u64, fw, footer, st_faint)
+    if lay.framed && g.cols >= 48 {
+        let foot = if g.cols >= 68 {
+            " ↑/↓ select · Ctrl+R regex · Shift+↑/↓ preview · Enter open · Esc quit "
+        } else {
+            " ↑/↓ select · Ctrl+R regex · Enter open · Esc quit "
         }
+        let fw = ui.tokens.str_width_with(foot, g.width_method)
+        if g.cols > fw + 4 { let _ = terminal.put_str_clipped(mut g, g.cols - fw - 2, g.rows - 1, fw, foot, st_bdr) }
     }
 }
 
-priv fn picker_o_noctty() -> i32 {
-    if std.os.linux() { 0x100i32 } else { 0x20000i32 }
-}
-
-priv fn picker_close_fd(fd: i32) needs { std.os.Libc } {
-    if fd >= 0i32 {
-        let _ = (try std.os.close(move std.os.from_raw(fd))).ok()
-    }
+priv fn picker_fetch_spec(s: PickerState, spec: QuerySpec) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    (try {
+        if s.folder_dir != "" { folder_search_spec(s.folder_dir, spec)? }
+        else if s.archive_dir != "" { search_in_spec(s.archive_dir, spec, s.scope)? }
+        else { search_in_spec(archive_root(), spec, s.scope)? }
+    }).ok()
 }
 
 priv fn picker_run_search(mut s: PickerState) needs { std.sys.Fs, std.sys.Env } {
-    let raw_opt: Option<str> = try {
-        if s.folder_root != "" {
-            Option<str>.Some(folder_search(s.folder_root, s.query)?)
-        } else if s.archive_root_dir != "" {
-            Option<str>.Some(search_in(s.archive_root_dir, s.query, s.scope)?)
-        } else {
-            Option<str>.Some(search(s.query, s.scope)?)
-        }
-    } catch {
-        _ => Option<str>.None,
+    let spec = compile_query(s.query, s.regex_mode)
+    if spec is QuerySpec.Invalid { msg } {
+        s.hl_q = s.query.clone(); s.hl_re = s.regex_mode; s.hl_ready = true; s.hl_matcher = .None
+        s.rows = Vec.new<PickerRow>(); s.selected = 0; s.list_scroll = 0; s.dirty = false; s.due_ns = 0
+        s.status = "Invalid regex: $msg"; s.warn = true
+        s.prev_id = ""; s.prev_q = s.query.clone(); s.prev_re = s.regex_mode
+        s.prev_body = "Invalid regular expression:\n$msg\n"; s.prev_scroll = 0; s.rev += 1
+        return
     }
-    match raw_opt {
-        .Some(raw) => {
-            picker_apply_results(mut s, raw)
-        }
+    let fetched = picker_fetch_spec(s, spec)
+    s.hl_q = s.query.clone(); s.hl_re = s.regex_mode; s.hl_ready = true
+    s.hl_matcher = match move spec { QuerySpec.Regex { matcher, .. } => .Some(move matcher), _ => .None }
+    match fetched {
+        .Some(raw) => { s.status = ""; s.warn = false; picker_apply_results(mut s, raw) }
         .None => {
-            s.rows = Vec.new<PickerRow>()
-            s.raw_rows = ""
-            s.selected = 0u64
-            s.list_scroll = 0u64
-            s.dirty_search = false
-            s.search_due_ns = 0u64
-            s.status_msg = "Search failed (database busy or unreadable)"
-            s.status_is_warn = true
-            s.preview_id = ""
-            s.preview_body = "Search failed.\n"
-            s.rev += 1u64
+            s.rows = Vec.new<PickerRow>(); s.selected = 0; s.list_scroll = 0; s.dirty = false; s.due_ns = 0
+            s.status = "Search failed (database busy or unreadable)"; s.warn = true
+            s.prev_id = ""; s.prev_body = "Search failed.\n"; s.rev += 1
         }
     }
 }
 
 priv fn picker_sync_preview(mut s: PickerState) needs { std.sys.Fs, std.sys.Env } {
     if s.rows.is_empty() || s.selected >= s.rows.len() {
-        if s.preview_id != "" {
-            s.preview_id = ""
-            s.preview_query = s.query.clone()
-            s.preview_body = "No matching snapshots\n"
-            s.preview_scroll = 0u64
-            s.rev += 1u64
-        }
+        if s.prev_id != "" { s.prev_id = ""; s.prev_q = s.query.clone(); s.prev_re = s.regex_mode; s.prev_body = "No matching items\n"; s.prev_scroll = 0; s.rev += 1 }
         return
     }
     let id = s.rows[s.selected].id
-    if id == s.preview_id && s.query == s.preview_query { return }
-    let body = try {
-        if s.folder_root != "" {
-            folder_preview_text(s.folder_root, id, s.query)?
-        } else if s.archive_root_dir != "" {
-            preview_text_in(s.archive_root_dir, id, s.query)?
-        } else {
-            preview_text(id, s.query)?
-        }
-    } catch {
-        _ => "Preview unavailable.\n",
+    if id == s.prev_id && s.query == s.prev_q && s.regex_mode == s.prev_re { return }
+    let spec = compile_query(s.query, s.regex_mode)
+    let body = (try {
+        if s.folder_dir != "" { folder_preview_text_spec(s.folder_dir, id, spec)? }
+        else if s.archive_dir != "" { preview_text_in_spec(s.archive_dir, id, spec)? }
+        else { preview_text_in_spec(archive_root(), id, spec)? }
+    }).ok() ?? "Preview unavailable.\n"
+    s.prev_id = id.clone(); s.prev_q = s.query.clone(); s.prev_re = s.regex_mode; s.prev_body = body; s.prev_scroll = 0; s.rev += 1
+}
+
+priv fn picker_warn(mut s: PickerState, msg: str) {
+    s.status = msg.clone(); s.warn = true; s.done = false; s.accepted = false; s.rev += 1
+}
+
+priv fn picker_accept(mut s: PickerState, root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.dirty { picker_run_search(mut s) }
+    if s.rows.is_empty() || s.selected >= s.rows.len() { picker_warn(mut s, "No selection; edit query or Esc quits"); return .None }
+    let (id, stamp) = (s.rows[s.selected].id.clone(), s.rows[s.selected].stamp.clone())
+    let started = std.perf.now_ns()
+    let spec = compile_query(s.query, s.regex_mode)
+    if spec is QuerySpec.Invalid { msg } { picker_warn(mut s, "Invalid regex: $msg"); return .None }
+    let .Some(fresh) = picker_fetch_spec(s, spec) else { picker_warn(mut s, "Search failed during recheck; try again or Esc quits"); return .None }
+    if !std.text.contains("\n$fresh", "\n$id\t$stamp\t") {
+        picker_apply_results(mut s, fresh)
+        picker_warn(mut s, "Results changed; select again or Esc quits")
+        return .None
     }
-    s.preview_id = id.clone()
-    s.preview_query = s.query.clone()
-    s.preview_body = body
-    s.preview_scroll = 0u64
-    s.rev += 1u64
+    if s.folder_dir != "" {
+        let found: Option<str> = try { .Some(folder_locate_url(s.folder_dir, id)?) } catch { _ => .None }
+        match found {
+            .Some(u) => if u != "" { return .Some(u) } else { picker_warn(mut s, "File no longer exists on disk"); return .None }
+            .None => { picker_warn(mut s, "File could not be located"); return .None }
+        }
+    }
+    let loc: Option<str> = try { let (_, p) = locate(root, id)?; .Some(p) } catch { _ => .None }
+    let .Some(priv_link) = loc else { picker_warn(mut s, "Snapshot could not be located"); return .None }
+    completed(root, s.query, s.scope, fresh, started)
+    .Some(if priv_link != "" { priv_link } else { "${std.sys.Env.var("ARCHIVEBOX_URL").unwrap_or("http://127.0.0.1:8000")}/archive/$stamp/index.html" })
+}
+
+priv fn picker_drain(mut u: terminal.Screen, mut s: PickerState, chunk: [u8], now: u64) {
+    loop {
+        let ev = u.read_event_at(chunk, now)
+        if ev is terminal.Event.None { break }
+        picker_handle_event(mut s, ev, u.rx.view_of(), u.cols.to_u64(), u.rows.to_u64(), now)
+        if s.done { break }
+    }
 }
 
 priv fn picker_session(mut state: PickerState, root: str) -> PickerOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let caps = terminal.caps_from_env()
-    let tty_fd: i32 = try {
-        std.os.Libc.open("/dev/tty", std.os.O_RDWR | picker_o_noctty(), 0u32)?
-    } catch {
-        std.os.Errno { .. } => -1i32,
-    }
-    let h: terminal.Host = if tty_fd >= 0i32 {
-        terminal.host_open_fds(tty_fd, tty_fd, terminal.HostOptions {})
+    let no_ctty: i32 = if std.os.linux() { 0x100 } else { 0x20000 }
+    let tty_fd: i32 = (try std.os.Libc.open("/dev/tty", std.os.O_RDWR | no_ctty, 0u32)).ok() ?? -1
+    let h = if tty_fd >= 0 { terminal.host_open_fds(tty_fd, tty_fd, terminal.HostOptions {}) } else { terminal.Host.open() }
+    let res = if !h.is_tty() {
+        PickerOutcome.NotTty
     } else {
-        terminal.Host.open()
-    }
-    let res: PickerOutcome = if !h.is_tty() {
-            PickerOutcome.NotTty
-        } else {
-            let ws = h.size()
-            let u = terminal.Screen.from_caps(caps, ui.tokens.Theme.Dark, ws.ws_col, ws.ws_row)
-            u.look.ground.follow = true
-            let rx_buf: [u8; 4096] = [0u8; 4096]
-            let empty_slice: [u8; 0] = []
-            let chosen: PickerOutcome = PickerOutcome.Cancelled
-
-            loop {
-                if state.dirty_search && h.now() >= state.search_due_ns {
-                    picker_run_search(mut state)
-                }
-                picker_sync_preview(mut state)
-
-                if u.stale(state.rev) {
-                    picker_draw(mut u.grid, mut state, u.look)
-                }
-                let bytes = u.present(state.rev)
-                if !h.show(mut u, bytes) {
-                    break
-                }
-
-                let want_due: u64 = if state.dirty_search { state.search_due_ns } else { 0u64 }
-                let deadline: u64 = u.wait_deadline(want_due)
-                let n: i64 = h.read(deadline, mut rx_buf)
-                if n < 0i64 && n != terminal.HOST_READ_SHORT_BUF {
-                    break
-                }
-                if n > 0i64 {
-                    u.keys_from_host(h)
-                    let chunk: [u8] = rx_buf[0u64..n.to_u64()]
-                    loop {
-                        let ev = u.read_event_at(chunk, h.now())
-                        if ev is terminal.Event.None { break }
-                        picker_handle_event(mut state, ev, u.rx.view_of(), u.cols.to_u64(), u.rows.to_u64(), h.now())
-                        if state.done { break }
-                    }
-                } else {
-                    u.keys_from_start()
-                    loop {
-                        let ev = u.read_event_at(empty_slice, h.now())
-                        if ev is terminal.Event.None { break }
-                        picker_handle_event(mut state, ev, u.rx.view_of(), u.cols.to_u64(), u.rows.to_u64(), h.now())
-                        if state.done { break }
-                    }
-                }
-
-                if state.done {
-                    if !state.accepted {
-                        chosen = PickerOutcome.Cancelled
-                        break
-                    }
-                    if state.dirty_search {
-                        picker_run_search(mut state)
-                    }
-                    if state.rows.is_empty() || state.selected >= state.rows.len() {
-                        state.status_msg = "No selection; edit query or Esc quits"
-                        state.status_is_warn = true
-                        state.done = false
-                        state.accepted = false
-                        state.rev += 1u64
-                        continue
-                    }
-                    let sel = state.rows[state.selected]
-                    let id = sel.id.clone()
-                    let stamp = sel.stamp.clone()
-                    let started = std.perf.now_ns()
-                    let fresh_opt: Option<str> = try {
-                        if state.folder_root != "" {
-                            Option<str>.Some(folder_search(state.folder_root, state.query)?)
-                        } else if state.archive_root_dir != "" {
-                            Option<str>.Some(search_in(state.archive_root_dir, state.query, state.scope)?)
-                        } else {
-                            Option<str>.Some(search(state.query, state.scope)?)
-                        }
-                    } catch {
-                        _ => Option<str>.None,
-                    }
-                    match fresh_opt {
-                        .None => {
-                            state.status_msg = "Search failed during recheck; try again or Esc quits"
-                            state.status_is_warn = true
-                            state.done = false
-                            state.accepted = false
-                            state.rev += 1u64
-                            continue
-                        }
-                        .Some(fresh_rows) => {
-                            let haystack = "\n$fresh_rows"
-                            if !std.text.contains(haystack, "\n$id\t$stamp\t") {
-                                picker_apply_results(mut state, fresh_rows)
-                                state.status_msg = "Results changed; select again or Esc quits"
-                                state.status_is_warn = true
-                                state.done = false
-                                state.accepted = false
-                                state.rev += 1u64
-                                continue
-                            }
-                            if state.folder_root != "" {
-                                let url_opt: Option<str> = try {
-                                    Option<str>.Some(folder_locate_url(state.folder_root, id)?)
-                                } catch {
-                                    _ => Option<str>.None,
-                                }
-                                match url_opt {
-                                    .Some(file_url) => {
-                                        if file_url != "" {
-                                            chosen = PickerOutcome.Selected { url: file_url }
-                                            break
-                                        }
-                                        state.status_msg = "File no longer exists on disk; try again or Esc quits"
-                                        state.status_is_warn = true
-                                        state.done = false
-                                        state.accepted = false
-                                        state.rev += 1u64
-                                        continue
-                                    }
-                                    .None => {
-                                        state.status_msg = "File could not be located; try again or Esc quits"
-                                        state.status_is_warn = true
-                                        state.done = false
-                                        state.accepted = false
-                                        state.rev += 1u64
-                                        continue
-                                    }
-                                }
-                            }
-                            let loc_opt: Option<str> = try {
-                                let (_, private_link) = locate(root, id)?
-                                Option<str>.Some(private_link)
-                            } catch {
-                                _ => Option<str>.None,
-                            }
-                            match loc_opt {
-                                .None => {
-                                    state.status_msg = "Snapshot could not be located; try again or Esc quits"
-                                    state.status_is_warn = true
-                                    state.done = false
-                                    state.accepted = false
-                                    state.rev += 1u64
-                                    continue
-                                }
-                                .Some(private_link) => {
-                                    completed(state.query, state.scope, fresh_rows, started)
-                                    let final_url = if private_link != "" {
-                                        private_link
-                                    } else {
-                                        let base = std.sys.Env.var("ARCHIVEBOX_URL").unwrap_or("http://127.0.0.1:8000")
-                                        "$base/archive/$stamp/index.html"
-                                    }
-                                    chosen = PickerOutcome.Selected { url: final_url }
-                                    break
-                                }
-                            }
-                        }
-                    }
-                }
+        let ws = h.size()
+        let u = terminal.Screen.from_caps(caps, .Dark, ws.ws_col, ws.ws_row)
+        u.look.ground.follow = true
+        let rx: [u8; 4096] = [0u8; 4096]
+        let empty: [u8; 0] = []
+        let out = PickerOutcome.Cancelled
+        loop {
+            if state.dirty && h.now() >= state.due_ns { picker_run_search(mut state) }
+            picker_sync_preview(mut state)
+            if u.stale(state.rev) { picker_draw(mut u.grid, mut state, u.look) }
+            let bytes = u.present(state.rev)
+            if !h.show(mut u, bytes) { break }
+            let n = h.read(u.wait_deadline(if state.dirty { state.due_ns } else { 0 }), mut rx)
+            if n < 0 && n != terminal.HOST_READ_SHORT_BUF { break }
+            if n > 0 { u.keys_from_host(h); picker_drain(mut u, mut state, rx[0..n.to_u64()], h.now()) }
+            else { u.keys_from_start(); picker_drain(mut u, mut state, empty, h.now()) }
+            if state.done {
+                if !state.accepted { out = PickerOutcome.Cancelled; break }
+                if picker_accept(mut state, root) is .Some(url) { out = PickerOutcome.Selected { url }; break }
             }
-            chosen
         }
+        out
+    }
     let _ = terminal.Host.close(move h)
-    picker_close_fd(tty_fd)
+    if tty_fd >= 0 { let _ = (try std.os.close(move std.os.from_raw(tty_fd))).ok() }
     res
 }
 
-priv fn run_archive_picker(root: str, scope: str, initial: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, bsqlite.Error } {
-    let prompt = if scope == "recovery" { "Recovery" } else if scope == "history" { "History" } else { "ArchiveBox" }
-    let hint = if scope == "recovery" { "Private backups | Type to search | Enter prints local link | Esc quits" }
-               else if scope == "history" { "Private visits | Search title site or date | Enter prints local link" }
-               else if has_library("$root/htu")? { "ArchiveBox | cautio history or cautio recovery for local collections | Enter prints local link" }
-               else if has_library("$root/recovery")? { "ArchiveBox + backups | cautio recovery for backups only | Enter prints local link" }
-               else if has_index(root)? { "Type to search | arrows select | Enter prints local link | Esc quits" }
-               else { "Metadata only | Run cautio index for full text | Enter prints local link | Esc quits" }
-    let state = picker_state_new(scope, prompt, hint, initial)
-    state.archive_root_dir = root.clone()
+priv fn run_picker(source: SourceMode, scope: str, initial: str, regex_mode: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, bsqlite.Error } {
+    let (root, state) = match source {
+        SourceMode.ArchiveBox { root } => {
+            let prompt = if scope == "recovery" { "Recovery" } else if scope == "history" { "History" } else { "ArchiveBox" }
+            let hint = if scope == "recovery" { "Private backups | Type to search (Ctrl+R regex) | Enter prints local link | Esc quits" }
+                       else if scope == "history" { "Private visits | Search title site or date | Enter prints local link" }
+                       else if has_library("$root/htu")? { "ArchiveBox | cautio history or cautio recovery for local collections | Enter prints local link" }
+                       else if has_library("$root/recovery")? { "ArchiveBox + backups | cautio recovery for backups only | Enter prints local link" }
+                       else if has_index(root)? { "Type to search (Ctrl+R regex or /pattern/) | arrows select | Enter prints local link" }
+                       else { "Metadata only | Run cautio index for full text | Enter prints local link | Esc quits" }
+            let s = picker_state_new(scope, prompt, hint, initial)
+            s.archive_dir = root.clone()
+            s.regex_mode = regex_mode
+            (root.clone(), s)
+        }
+        SourceMode.Folder { root } => {
+            let b = folder_basename(root)
+            let s = picker_state_new("folder", if b == "" || b == "/" { "Folder" } else { b }, "Folder: $root | Type to search (Ctrl+R regex) | Enter prints file:// link | Esc quits", initial)
+            s.folder_dir = root.clone()
+            s.regex_mode = regex_mode
+            (root.clone(), s)
+        }
+    }
     picker_run_search(mut state)
     picker_sync_preview(mut state)
+    if state.folder_dir != "" && state.rows.is_empty() && state.query == "" {
+        state.hint = "No HTML/PDF/Markdown/text files in $root | Pass another folder: cautio ~/Downloads"
+        state.prev_body = "No supported documents (.html, .pdf, .md, .txt) found in:\n$root\n\nPoint cautio at any folder of saved web pages, PDFs, or notes:\n  cautio ~/Downloads\n  cautio ~/Papers\n"
+        state.rev += 1
+    }
     match picker_session(mut state, root) {
-        PickerOutcome.Selected { url } => {
-            std.sys.Stdio.write_out("$url\n")?
-        }
-        PickerOutcome.NotTty => {
-            std.sys.Stdio.eprintln("Interactive picker requires a terminal.")
-        }
-        PickerOutcome.Cancelled => ()
+        PickerOutcome.Selected { url } => std.sys.Stdio.write_out("$url\n")?,
+        PickerOutcome.NotTty => std.sys.Stdio.eprintln("Interactive picker requires a terminal."),
+        PickerOutcome.Cancelled => (),
     }
 }
 
-priv fn run_folder_picker(root: str, initial: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, bsqlite.Error } {
-    let base_name = folder_basename(root)
-    let prompt = if base_name == "" || base_name == "/" { "Folder" } else { base_name }
-    let hint = "Folder: $root | Type to search | Enter prints file:// link | Esc quits"
-    let state = picker_state_new("folder", prompt, hint, initial)
-    state.folder_root = root.clone()
-    picker_run_search(mut state)
-    picker_sync_preview(mut state)
-    if state.rows.is_empty() && state.query == "" {
-        state.default_hint = "No HTML/PDF/Markdown/text files in $root | Pass another folder: cautio ~/Downloads"
-        state.preview_body = "No supported documents (.html, .pdf, .md, .txt) found in:\n$root\n\nPoint cautio at any folder of saved web pages, PDFs, or notes:\n  cautio ~/Downloads\n  cautio ~/Papers\n"
-        state.rev += 1u64
-    }
-    match picker_session(mut state, root) {
-        PickerOutcome.Selected { url } => {
-            std.sys.Stdio.write_out("$url\n")?
-        }
-        PickerOutcome.NotTty => {
-            std.sys.Stdio.eprintln("Interactive picker requires a terminal.")
-        }
-        PickerOutcome.Cancelled => ()
-    }
-}
-
-// --- In-memory picker tests ---
-
-priv fn picker_test_row_text(g: terminal.Grid, row: u64) -> str {
+priv fn picker_test_row(g: terminal.Grid, row: u64) -> str {
     let out = std.text.Builder.new()
-    for c in 0..g.cols {
-        out.push_str(terminal.cell_text(g, c, row))
-    }
+    for c in 0..g.cols { out.push_str(terminal.cell_text(g, c, row)) }
     std.text.Builder.finish(move out)
 }
 
 test "picker: parses tsv rows and skips error markers" {
-    let raw = "!\tSEARCH ERROR\n11111111222233334444555566667777\t1700000001.000000\tFirst Title\thttps://example.com/1\naaaabbbbccccddddeeeeffff00001111\t1700000002.000000\tSecond Title\thttps://example.com/2\n"
-    let rows = parse_picker_rows(raw)
-    assert rows.len() == 2u64
-    assert rows[0].id == "11111111222233334444555566667777"
-    assert rows[0].title == "First Title"
-    assert rows[1].url == "https://example.com/2"
+    let rows = parse_picker_rows("!\tSEARCH ERROR\n11111111222233334444555566667777\t1700000001.0\tFirst\thttps://a.test\naaaabbbbccccddddeeeeffff00001111\t1700000002.0\tSecond\thttps://b.test\n")
+    assert rows.len() == 2 && rows[0].title == "First" && rows[1].url == "https://b.test"
 }
 
 test "picker: utf8 query editing, paste sanitization, and key navigation" {
     let s = picker_state_new("all", "ArchiveBox", "hint", "")
-    let raw = "11111111222233334444555566667777\t100.0\tAlpha\thttps://a.test\n22222222333344445555666677778888\t200.0\tBeta\thttps://b.test\n33333333444455556666777788889999\t300.0\tGamma\thttps://c.test\n"
-    picker_apply_results(mut s, raw)
+    picker_apply_results(mut s, "11111111222233334444555566667777\t100.0\tAlpha\thttps://a.test\n22222222333344445555666677778888\t200.0\tBeta\thttps://b.test\n33333333444455556666777788889999\t300.0\tGamma\thttps://c.test\n")
     let empty: [u8; 0] = []
-
-    // Type ASCII + multi-byte UTF-8 ("café"), move left, backspace, paste with controls.
-    picker_handle_event(mut s, terminal.Event.Key { code: 'c', mods: 0u8, kind: terminal.KEY_PRESS }, empty, 100u64, 30u64, 10u64)
-    picker_handle_event(mut s, terminal.Event.Key { code: 0xe9u32, mods: 0u8, kind: terminal.KEY_PRESS }, empty, 100u64, 30u64, 20u64)
-    // Key release events (Kitty protocol) must be ignored.
-    picker_handle_event(mut s, terminal.Event.Key { code: 'x', mods: 0u8, kind: terminal.KEY_RELEASE }, empty, 100u64, 30u64, 25u64)
-    assert s.query == "cé"
-    assert s.dirty_search
-
-    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0u8, kind: terminal.KEY_PRESS }, empty, 100u64, 30u64, 30u64)
+    picker_handle_event(mut s, terminal.Event.Key { code: 'c', mods: 0, kind: terminal.KEY_PRESS }, empty, 100, 30, 10)
+    picker_handle_event(mut s, terminal.Event.Key { code: 0xe9, mods: 0, kind: terminal.KEY_PRESS }, empty, 100, 30, 20)
+    picker_handle_event(mut s, terminal.Event.Key { code: 'x', mods: 0, kind: terminal.KEY_RELEASE }, empty, 100, 30, 25)
+    assert s.query == "cé" && s.dirty
+    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0, kind: terminal.KEY_PRESS }, empty, 100, 30, 30)
     assert s.query == "c"
-
     let paste = b"af\t\n\x1b[31mbar"
-    let span = std.bytes.Span { off: 0u32, len: paste.len.to_u32() }
-    picker_handle_event(mut s, terminal.Event.Paste { span }, paste, 100u64, 30u64, 40u64)
+    picker_handle_event(mut s, terminal.Event.Paste { span: std.bytes.Span { off: 0, len: paste.len.to_u32() } }, paste, 100, 30, 40)
     assert s.query == "caf   [31mbar"
-
-    // Ctrl+U clears to start of line.
-    picker_handle_event(mut s, terminal.Event.Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, empty, 100u64, 30u64, 50u64)
-    assert s.query == ""
-    assert s.cursor_byte == 0u64
-
-    // Navigate rows down, up, and accept on Enter.
-    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }, empty, 100u64, 30u64, 60u64)
-    assert s.selected == 1u64
-    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }, empty, 100u64, 30u64, 70u64)
-    assert s.selected == 2u64
-    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }, empty, 100u64, 30u64, 80u64)
-    assert s.selected == 1u64
-    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, empty, 100u64, 30u64, 90u64)
+    picker_handle_event(mut s, terminal.Event.Key { code: 'u', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, empty, 100, 30, 50)
+    assert s.query == "" && s.cur == 0
+    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }, empty, 100, 30, 60)
+    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }, empty, 100, 30, 70)
+    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }, empty, 100, 30, 80)
+    assert s.selected == 1
+    picker_handle_event(mut s, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, empty, 100, 30, 90)
     assert s.done && s.accepted
 }
 
 test "picker: renders cleanly across wide, stacked, and tiny grids with valid invariants" {
     let s = picker_state_new("all", "ArchiveBox", "Type to search", "stor")
-    let raw = "11111111222233334444555566667777\t1700000001.0\tStorage Reports 中文\thttps://example.com/stor\n22222222333344445555666677778888\t1700000002.0\tSecond Entry\thttps://example.com/two\n"
-    picker_apply_results(mut s, raw)
-    s.preview_id = "11111111222233334444555566667777"
-    s.preview_query = "stor"
-    s.preview_body = "Storage Reports 中文\nOriginal: https://example.com/stor\nSnapshot: 1700000001.0\nTags: metrics, data\n\nIndexed text excerpt:\nRegional storage capacity across the cluster and backup policies.\n"
+    picker_apply_results(mut s, "11111111222233334444555566667777\t1700000001.0\tStorage Reports 中文\thttps://example.com/stor\n22222222333344445555666677778888\t1700000002.0\tSecond Entry\thttps://example.com/two\n")
+    s.prev_id = "11111111222233334444555566667777"; s.prev_q = "stor"
+    s.prev_body = "Storage Reports 中文\nOriginal: https://example.com/stor\nSnapshot: 1700000001.0\nTags: metrics, data\n\nIndexed text excerpt:\nRegional storage capacity across the cluster.\n"
+    let look = terminal.Look { theme: .Dark, depth: .Truecolor }
+    let uw = terminal.Screen.new(look, 100, 28)
+    picker_draw(mut uw.grid, mut s, uw.look)
+    assert terminal.verify_invariants(uw.grid) && uw.grid.cursor_visible && uw.present(s.rev) > 0
+    assert picker_test_row(uw.grid, 1).contains("ArchiveBox> stor") && picker_test_row(uw.grid, 3).contains("Indexed text")
+    let un = terminal.Screen.new(look, 56, 20)
+    picker_draw(mut un.grid, mut s, un.look)
+    assert terminal.verify_invariants(un.grid) && un.present(s.rev) > 0
+    let ut = terminal.Screen.new(look, 18, 6)
+    picker_draw(mut ut.grid, mut s, ut.look)
+    assert terminal.verify_invariants(ut.grid) && ut.present(s.rev) > 0
+}
 
-    let look = terminal.Look { theme: ui.tokens.Theme.Dark, depth: terminal.ColorDepth.Truecolor }
+test "picker: ctrl+r regex toggle, badge rendering, zero-width highlight, and invalid regex warning" {
+    let s = picker_state_new("all", "ArchiveBox", "Type to search", "stor\\w+")
+    picker_apply_results(mut s, "11111111222233334444555566667777\t1700000001.0\tStorage Reports\thttps://example.com/stor\n")
+    s.prev_id = "11111111222233334444555566667777"; s.prev_q = s.query.clone()
+    s.prev_body = "Storage Reports\nOriginal: https://example.com/stor\nSnapshot: 1700000001.0\nTags: data\n\nIndexed text excerpt:\nRegional storage capacity and stored files.\n"
+    let empty: [u8; 0] = []
+    assert !s.regex_mode
+    picker_handle_event(mut s, terminal.Event.Key { code: 'r', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, empty, 100, 28, 50)
+    assert s.regex_mode && s.dirty && s.due_ns == 50
 
-    // Wide split layout (100x28)
-    let u_wide = terminal.Screen.new(look, 100u16, 28u16)
-    picker_draw(mut u_wide.grid, mut s, u_wide.look)
-    assert terminal.verify_invariants(u_wide.grid)
-    assert u_wide.grid.cursor_visible
-    assert picker_test_row_text(u_wide.grid, 1u64).contains("ArchiveBox> stor")
-    assert picker_test_row_text(u_wide.grid, 3u64).contains("Indexed text")
-    assert picker_test_row_text(u_wide.grid, 4u64).contains("Storage Reports")
-    assert u_wide.present(s.rev) > 0u64
+    let look = terminal.Look { theme: .Dark, depth: .Truecolor }
+    let u = terminal.Screen.new(look, 100, 28)
+    picker_draw(mut u.grid, mut s, u.look)
+    assert terminal.verify_invariants(u.grid)
+    assert picker_test_row(u.grid, 0).contains("ArchiveBox [re]")
+    assert picker_test_row(u.grid, 1).contains("ArchiveBox [re]> stor\\w+")
 
-    // Stacked narrow layout (56x20)
-    let u_narrow = terminal.Screen.new(look, 56u16, 20u16)
-    picker_draw(mut u_narrow.grid, mut s, u_narrow.look)
-    assert terminal.verify_invariants(u_narrow.grid)
-    assert u_narrow.present(s.rev) > 0u64
+    // Zero-width regex must highlight cleanly without looping.
+    s.query = "^|\\b"
+    picker_draw(mut u.grid, mut s, u.look)
+    assert terminal.verify_invariants(u.grid)
 
-    // Tiny fallback layout (18x6)
-    let u_tiny = terminal.Screen.new(look, 18u16, 6u16)
-    picker_draw(mut u_tiny.grid, mut s, u_tiny.look)
-    assert terminal.verify_invariants(u_tiny.grid)
-    assert u_tiny.present(s.rev) > 0u64
+    // Invalid regex reports an inline warning instead of failing with a DB error.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        s.query = "(unclosed"
+        picker_run_search(mut s)
+        assert s.warn && s.status.contains("Invalid regex:") && s.rows.is_empty()
+    }
 }

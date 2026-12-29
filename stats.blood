@@ -58,7 +58,7 @@ priv fn save_count(root: str, term: str, scope: str, hits: i64, ms: i64) needs {
 
 // Only explicit CLI calls and accepted picker selections cross this boundary.
 // Failed logging is deliberately independent of search and preview.
-priv fn completed(query: str, scope: str, rows: str, started: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+priv fn completed(root: str, query: str, scope: str, rows: str, started: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
     let elapsed = (std.perf.now_ns() - started) / 1000000
     if std.sys.Env.var("CAUTIO_LOG_QUERIES").unwrap_or("1") == "0" { return }
     let term = stat_term(query)
@@ -69,7 +69,9 @@ priv fn completed(query: str, scope: str, rows: str, started: u64) needs { std.s
         if rows.byte(i) == 10 { n += 1 }
         i += 1
     }
-    let _ = try { save_count(archive_root(),term,scope,n,elapsed.to_i64())?; true } catch { _ => false }
+    // A scoped command with no matching library must not write into an ordinary folder.
+    if !((try has_library(root)).ok() ?? false) { return }
+    let _ = try { save_count(root,term,scope,n,elapsed.to_i64())?; true } catch { _ => false }
 }
 
 priv fn report_counts(path: str, day: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -96,6 +98,7 @@ priv fn report_counts(path: str, day: i64) -> str needs { std.sys.Fs } fails { b
 
 priv fn show_stats(clear: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
     let root = archive_root()
+    if !has_library(root)? { std.sys.Stdio.write_out("No ArchiveBox library here.\n")?; return }
     let dir = "$root/.cautio-local"
     let path = "$dir/query-counts.sqlite3"
     if !std.sys.Fs.exists(path)? { std.sys.Stdio.write_out("No local search counts yet.\n")?; return }

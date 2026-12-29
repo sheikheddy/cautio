@@ -2,6 +2,6 @@ Package {
     name: "cautio"
     version: "0.1.0"
     entry: "cautio.main"
-    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }]
+    deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }, Dep { name: "regex", source: .Blood }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }]
     ffi: .Some { value: Ffi {} }
 }

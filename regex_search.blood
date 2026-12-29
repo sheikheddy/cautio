@@ -1,0 +1,518 @@
+namespace cautio
+
+// Regex search engine with Russ Cox-style SQLite FTS5 trigram prefiltering.
+//
+// Activation:
+//   - Explicit regex mode (`-r` / `--regex` on CLI, or `Ctrl+R` in the picker)
+//   - Inline `/pattern/` or `/pattern/i` syntax (unescaped `/` inside stays literal
+//     so file paths and URLs like `/archive/123/` are never misread as regex)
+//
+// Case sensitivity:
+//   - Smart-case by default: lowercase patterns without inline `(?i)` / `(?-i)`
+//     match case-insensitively; patterns with any uppercase literal match case-sensitively.
+//   - Inline `/pattern/i` forces case-insensitive matching.
+
+priv enum QuerySpec {
+    Empty,
+    Literal { raw: str, lower: str },
+    Regex { raw: str, pattern: str, matcher: regex.Matcher, prefilter: Vec<str> },
+    Invalid { msg: str },
+}
+
+priv fn parse_inline_regex(raw: str) -> Option<(str, bool)> {
+    let t = raw.trim()
+    if t.len() < 3 || t.byte(0) != '/' { return .None }
+    let (end, force_icase): (u64, bool) = if t.len() >= 4 && t.byte(t.len() - 1) == 'i' && t.byte(t.len() - 2) == '/' {
+        (t.len() - 2, true)
+    } else if t.byte(t.len() - 1) == '/' {
+        (t.len() - 1, false)
+    } else {
+        return .None
+    }
+    if end <= 1 { return .None }
+    let buf = std.bytes.Bytes.with_capacity(end - 1)
+    let escaped = false
+    for i in 1..end {
+        let b = t.byte(i)
+        if escaped {
+            if b == '/' {
+                buf.push_byte('/')
+            } else {
+                buf.push_byte('\\')
+                buf.push_byte(b)
+            }
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '/' {
+            // Unescaped `/` inside the query (e.g. `/archive/123/`): treat as literal path/URL.
+            return .None
+        } else {
+            buf.push_byte(b)
+        }
+    }
+    if escaped { return .None }
+    let .Ok(pat) = (try std.text.from_utf8_slice(buf.view_of())) else { return .None }
+    if pat == "" { return .None }
+    .Some((pat, force_icase))
+}
+
+priv fn has_inline_case_flag(pat: str) -> bool {
+    let i: u64 = 0
+    let in_class: u64 = 0
+    while i < pat.len() {
+        let b = pat.byte(i)
+        if b == '\\' {
+            i += 2
+            continue
+        }
+        if b == '[' {
+            in_class += 1
+            i += 1
+            continue
+        }
+        if b == ']' && in_class > 0 {
+            in_class -= 1
+            i += 1
+            continue
+        }
+        if in_class == 0 && b == '(' && i + 1 < pat.len() && pat.byte(i + 1) == '?' {
+            let j = i + 2
+            let saw_i = false
+            while j < pat.len() {
+                let c = pat.byte(j)
+                if c == 'i' {
+                    saw_i = true
+                    j += 1
+                } else if c == '-' || c == 'm' || c == 's' || c == 'u' || c == 'x' || c == 'R' || c == 'U' {
+                    j += 1
+                } else {
+                    if saw_i && (c == ':' || c == ')') { return true }
+                    break
+                }
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn fts_quote_phrase(lit: str) -> str {
+    let esc = lit.replace("\"", "\"\"")
+    "\"$esc\""
+}
+
+priv fn lit_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 { return true }
+    }
+    false
+}
+
+priv fn lit_is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128u8 { return false }
+    }
+    true
+}
+
+priv fn lit_usable_for_fts(s: str, ascii_only: bool) -> bool {
+    if std.text.char_count(s) < 3 || lit_has_nul(s) { return false }
+    if ascii_only && !lit_is_ascii(s) { return false }
+    true
+}
+
+priv fn filter_valid_arms(arms: [str], ascii_only: bool, max_arms: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if arms.len == 0 || arms.len > max_arms { return out }
+    for arm in arms {
+        if !lit_usable_for_fts(arm, ascii_only) { return Vec.new<str>() }
+        let dup = false
+        for prev in out {
+            if prev == arm { dup = true; break }
+        }
+        if !dup { out.push(arm.clone()) }
+    }
+    out
+}
+
+priv fn min_arm_chars(arms: [str]) -> u64 {
+    if arms.len == 0 { return 0 }
+    let best = std.text.char_count(arms[0])
+    for i in 1..arms.len {
+        let c = std.text.char_count(arms[i])
+        if c < best { best = c }
+    }
+    best
+}
+
+priv fn push_and_term(mut terms: Vec<str>, lit: str) {
+    let low = std.text.ascii_lower_str(lit)
+    for existing in terms {
+        let elow = std.text.ascii_lower_str(existing)
+        if elow == low || elow.contains(low) { return }
+    }
+    terms.push(lit.clone())
+}
+
+priv fn pick_better_disjunction(move cur: Vec<str>, move cand: Vec<str>) -> Vec<str> {
+    if cand.len() < 2 { return cur }
+    if cur.len() < 2 { return cand }
+    if cand.len() < cur.len() { return cand }
+    if cand.len() == cur.len() && min_arm_chars(cand.view_of()) > min_arm_chars(cur.view_of()) { return cand }
+    cur
+}
+
+// Build a list of FTS5 MATCH queries whose UNION is a guaranteed superset of
+// every document body that can match the regex. Empty result means no sound
+// >= 3-char trigram prefilter exists, so callers fall back to a full scan.
+//
+// Soundness with case folding:
+// - SQLite FTS5 `trigram` applies Unicode simple case folding on every codepoint,
+//   matching UCD 16.0.0 simple case folding on all ASCII characters (including
+//   the only two non-ASCII fold equivalents `ſ` U+017F -> `s` and `K` U+212A -> `k`).
+// - Therefore ASCII literals from `raw_parsed` are sound even when smart-case
+//   prepends `(?i)`.
+// - Non-ASCII literals are taken only from `compiled_parsed` (after any `(?i)`
+//   has already resolved), where `pat_literal_scalar` keeps only scalars with a
+//   singleton fold orbit (such as CJK, Kana, Hangul) or exact case-sensitive atoms.
+priv fn build_fts_prefilter(raw_parsed: regex.Parsed, compiled_parsed: regex.Parsed) -> Vec<str> {
+    let raw_info = raw_parsed.info()
+    let comp_info = compiled_parsed.info()
+
+    let req_strs = Vec.new<str>()
+    for rl in raw_info.required_literals {
+        req_strs.push(rl.text.clone())
+    }
+    let req_arms = filter_valid_arms(req_strs.view_of(), true, 8)
+    let lead_arms = filter_valid_arms(comp_info.lead_literals.view_of(), false, 8)
+    let raw_lead_arms = filter_valid_arms(raw_info.lead_literals.view_of(), true, 8)
+    let alt_arms = filter_valid_arms(comp_info.literal_alts.view_of(), false, 8)
+    let raw_alt_arms = filter_valid_arms(raw_info.literal_alts.view_of(), true, 8)
+
+    // Collect mandatory single literals (CONJUNCTION / AND).
+    let and_terms = Vec.new<str>()
+    if req_arms.len() == 1 { push_and_term(mut and_terms, req_arms[0]) }
+    if lead_arms.len() == 1 { push_and_term(mut and_terms, lead_arms[0]) }
+    if raw_lead_arms.len() == 1 { push_and_term(mut and_terms, raw_lead_arms[0]) }
+    if alt_arms.len() == 1 { push_and_term(mut and_terms, alt_arms[0]) }
+    if raw_alt_arms.len() == 1 { push_and_term(mut and_terms, raw_alt_arms[0]) }
+
+    // Collect best mandatory disjunction (DISJUNCTION / OR over 2..=8 arms).
+    let or_arms = Vec.new<str>()
+    if req_arms.len() >= 2 { or_arms = pick_better_disjunction(move or_arms, req_arms) }
+    if lead_arms.len() >= 2 { or_arms = pick_better_disjunction(move or_arms, lead_arms) }
+    if raw_lead_arms.len() >= 2 { or_arms = pick_better_disjunction(move or_arms, raw_lead_arms) }
+    if alt_arms.len() >= 2 { or_arms = pick_better_disjunction(move or_arms, alt_arms) }
+    if raw_alt_arms.len() >= 2 { or_arms = pick_better_disjunction(move or_arms, raw_alt_arms) }
+    for s in raw_parsed.required_literal_sets() {
+        let valid = filter_valid_arms(s.view_of(), true, 8)
+        if valid.len() >= 2 { or_arms = pick_better_disjunction(move or_arms, move valid) }
+    }
+
+    let queries = Vec.new<str>()
+    if !and_terms.is_empty() {
+        let base_parts = Vec.new<str>()
+        for t in and_terms { base_parts.push(fts_quote_phrase(t)) }
+        let base = std.text.join(base_parts, " ")
+        if or_arms.len() >= 2 && or_arms.len() <= 4 {
+            for arm in or_arms {
+                queries.push("$base ${fts_quote_phrase(arm)}")
+            }
+        } else {
+            queries.push(base)
+        }
+    } else if or_arms.len() >= 2 {
+        for arm in or_arms {
+            queries.push(fts_quote_phrase(arm))
+        }
+    }
+    queries
+}
+
+priv fn compile_query(raw: str, force_regex: bool) -> QuerySpec {
+    if raw.trim() == "" { return QuerySpec.Empty }
+    let (is_re, pat, force_icase): (bool, str, bool) = if force_regex {
+        (true, raw.clone(), false)
+    } else {
+        match parse_inline_regex(raw) {
+            .Some((p, ic)) => (true, p, ic),
+            .None => (false, "", false),
+        }
+    }
+    if !is_re {
+        return QuerySpec.Literal { raw: raw.clone(), lower: std.text.ascii_lower_str(raw) }
+    }
+    let raw_parsed = match (try regex.parse_runtime(pat)) {
+        .Ok(p) => p,
+        .Err(regex.Refused { why, .. }) => return QuerySpec.Invalid { msg: why },
+    }
+    let raw_info = raw_parsed.info()
+    let apply_icase = force_icase || (!raw_info.has_upper_literal && !has_inline_case_flag(pat))
+    let opts = regex.CompileOptions { budget: .Runtime }
+    if apply_icase {
+        let folded = "(?i)$pat"
+        let comp_parsed = match (try regex.parse_runtime(folded)) {
+            .Ok(p) => p,
+            .Err(regex.Refused { why, .. }) => return QuerySpec.Invalid { msg: why },
+        }
+        let prefilter = build_fts_prefilter(raw_parsed, comp_parsed)
+        let matcher = match (try regex.Matcher.from_parsed(comp_parsed, opts)) {
+            .Ok(m) => m,
+            .Err(regex.Refused { why, .. }) => return QuerySpec.Invalid { msg: why },
+        }
+        QuerySpec.Regex { raw: raw.clone(), pattern: pat, matcher, prefilter }
+    } else {
+        let prefilter = build_fts_prefilter(raw_parsed, raw_parsed)
+        let matcher = match (try regex.Matcher.from_parsed(raw_parsed, opts)) {
+            .Ok(m) => m,
+            .Err(regex.Refused { why, .. }) => return QuerySpec.Invalid { msg: why },
+        }
+        QuerySpec.Regex { raw: raw.clone(), pattern: pat, matcher, prefilter }
+    }
+}
+
+priv fn query_is_regex_active(raw: str, force_regex: bool) -> bool {
+    force_regex || (parse_inline_regex(raw) is .Some)
+}
+
+// Stream all `(id, body)` rows from the FTS5 content shadow table in small
+// keyset-paginated batches so full scans never hit bsqlite's 128 MiB RowSet cap.
+priv fn regex_full_scan_content(mut db: bsqlite.Database, matcher: regex.Matcher, mut scratch: regex.Scratch, strip_dashes: bool, mut ids: Set<str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let has_last = false
+    let last_id: i64 = 0
+    let batch: i64 = 8
+    loop {
+        let res = if !has_last {
+            try db.query_params("SELECT id, c0, c1 FROM pages_content ORDER BY id LIMIT ?", [.Int(batch)])
+        } else {
+            try db.query_params("SELECT id, c0, c1 FROM pages_content WHERE id > ? ORDER BY id LIMIT ?", [.Int(last_id), .Int(batch)])
+        }
+        let rows = match res {
+            .Ok(r) => r,
+            .Err(bsqlite.Error.ResourceLimit) if batch > 1 => { batch = 1; continue }
+            .Err(_) if !has_last => return false,
+            .Err(e) => fail e,
+        }
+        if rows.is_empty() { break }
+        for row in rows.rows {
+            let .Int(rid) = row.vals[0] else { fail bsqlite.Error.Corrupt }
+            last_id = rid
+            has_last = true
+            let .Some(raw_id) = row.vals[1].as_str() else { continue }
+            let body = row.vals[2].as_str().unwrap_or("")
+            if matcher.is_match_bytes_at_scratch(body, 0, mut scratch) {
+                let _ = ids.insert(if strip_dashes { raw_id.replace("-", "") } else { raw_id.clone() })
+            }
+        }
+        if rows.len() < batch.to_u64() { break }
+    }
+    true
+}
+
+priv fn regex_body_matches_db(mut db: bsqlite.Database, matcher: regex.Matcher, prefilter: [str], strip_dashes: bool, mut ids: Set<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scratch = matcher.scratch()
+    if prefilter.len > 0 {
+        let checked = Set.new<i64>()
+        for mq in prefilter {
+            let cand = db.query_params("SELECT rowid, id FROM pages WHERE body MATCH ?", [bsqlite.OwnedVal.text(mq)])?
+            for row in cand.rows {
+                let .Int(rid) = row.vals[0] else { fail bsqlite.Error.Corrupt }
+                let .Some(raw_id) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
+                if checked.contains(rid) { continue }
+                let _ = checked.insert(rid)
+                let body_rows = db.query_params("SELECT body FROM pages WHERE rowid=?", [.Int(rid)])?
+                if body_rows.is_empty() { continue }
+                let body = body_rows.rows[0].vals[0].as_str().unwrap_or("")
+                if matcher.is_match_bytes_at_scratch(body, 0, mut scratch) {
+                    let _ = ids.insert(if strip_dashes { raw_id.replace("-", "") } else { raw_id.clone() })
+                }
+            }
+        }
+        return
+    }
+    // No >= 3-char literal prefilter (e.g. `\d{4}` or `a.b`): stream every page body.
+    if regex_full_scan_content(mut db, matcher, mut scratch, strip_dashes, mut ids)? {
+        return
+    }
+    let all = db.query("SELECT rowid, id FROM pages")?
+    for row in all.rows {
+        let .Int(rid) = row.vals[0] else { fail bsqlite.Error.Corrupt }
+        let .Some(raw_id) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
+        let body_rows = db.query_params("SELECT body FROM pages WHERE rowid=?", [.Int(rid)])?
+        if body_rows.is_empty() { continue }
+        let body = body_rows.rows[0].vals[0].as_str().unwrap_or("")
+        if matcher.is_match_bytes_at_scratch(body, 0, mut scratch) {
+            let _ = ids.insert(if strip_dashes { raw_id.replace("-", "") } else { raw_id.clone() })
+        }
+    }
+}
+
+priv fn regex_excerpt(body: str, matcher: regex.Matcher) -> str {
+    if body == "" { return "" }
+    let start: u64 = match regex.find(matcher, body) {
+        .Some(sp) => if sp.lo > 400 { sp.lo - 400 } else { 0 },
+        .None => 0,
+    }
+    while start > 0 && !body.is_char_boundary(start) { start -= 1 }
+    let end = std.num.min<u64>(body.len(), start + 3200)
+    while end > start && !body.is_char_boundary(end) { end -= 1 }
+    clean_field(body[start..end].clone())
+}
+
+test "regex: inline slash syntax, smart-case, and prefilter planning" {
+    assert parse_inline_regex("/7000\\.\\d+/") == .Some(("7000\\.\\d+", false))
+    assert parse_inline_regex("/ArchiveBox/i") == .Some(("ArchiveBox", true))
+    assert parse_inline_regex("/a\\/b/") == .Some(("a/b", false))
+    assert parse_inline_regex("/a\\\\/") == .Some(("a\\\\", false))
+    assert parse_inline_regex("/a\\/") == .None
+    assert parse_inline_regex("/archive/17000/") == .None
+    assert parse_inline_regex("/Users/me/Downloads") == .None
+    assert parse_inline_regex("//") == .None
+    assert parse_inline_regex("/") == .None
+
+    assert has_inline_case_flag("(?i)foo")
+    assert has_inline_case_flag("(?-i)foo")
+    assert has_inline_case_flag("(?mi:foo)")
+    assert !has_inline_case_flag("(?m)foo")
+    assert !has_inline_case_flag("(?P<id>\\d+)")
+    assert !has_inline_case_flag("[(?i)]foo")
+
+    // Smart-case: lowercase matches uppercase; uppercase stays case-sensitive unless /i.
+    match compile_query("storage.*report", true) {
+        QuerySpec.Regex { matcher, prefilter, .. } => {
+            assert regex.is_match(matcher, "Regional Storage Report")
+            assert prefilter.len() == 1 && prefilter[0].contains("storage")
+        }
+        _ => assert false,
+    }
+    match compile_query("Storage", true) {
+        QuerySpec.Regex { matcher, .. } => {
+            assert regex.is_match(matcher, "Storage")
+            assert !regex.is_match(matcher, "storage")
+        }
+        _ => assert false,
+    }
+    match compile_query("/Storage/i", false) {
+        QuerySpec.Regex { matcher, .. } => {
+            assert regex.is_match(matcher, "storage")
+            assert regex.is_match(matcher, "STORAGE")
+        }
+        _ => assert false,
+    }
+    // Disjunction prefiltering: `(local|remote).*backup` combines AND + OR.
+    match compile_query("(local|remote).*backup", true) {
+        QuerySpec.Regex { prefilter, .. } => {
+            assert prefilter.len() == 2
+            assert prefilter[0].contains("backup") && prefilter[1].contains("backup")
+        }
+        _ => assert false,
+    }
+    // Pure disjunction: `alpha|beta|gamma`.
+    match compile_query("alpha|beta|gamma", true) {
+        QuerySpec.Regex { prefilter, .. } => assert prefilter.len() == 3,
+        _ => assert false,
+    }
+    // Short / class-only pattern falls back to full scan (empty prefilter).
+    match compile_query("\\d{4}", true) {
+        QuerySpec.Regex { prefilter, .. } => assert prefilter.is_empty(),
+        _ => assert false,
+    }
+    // CJK literal gets a sound trigram prefilter even under smart-case.
+    match compile_query("中文测试.*2024", true) {
+        QuerySpec.Regex { prefilter, .. } => {
+            assert prefilter.len() == 1 && prefilter[0].contains("中文测试") && prefilter[0].contains("2024")
+        }
+        _ => assert false,
+    }
+    // Invalid regex produces QuerySpec.Invalid without panicking.
+    assert compile_query("(unclosed", true) is QuerySpec.Invalid { .. }
+    assert compile_query("/[bad/", false) is QuerySpec.Invalid { .. }
+}
+
+test "regex: utf8-safe excerpt centering on match" {
+    let prefix = std.text.Builder.new()
+    for _ in 0..120 { prefix.push_str("Café ") }
+    let body = "${std.text.Builder.finish(move prefix)}TARGET_7000.12345 trailing text"
+    match compile_query("7000\\.\\d+", true) {
+        QuerySpec.Regex { matcher, .. } => {
+            let ex = regex_excerpt(body, matcher)
+            assert ex.contains("TARGET_7000.12345")
+            assert ex.len() <= 3200
+        }
+        _ => assert false,
+    }
+}
+
+test "regex: end-to-end ArchiveBox and folder search with prefilter and fallback scan" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-regex")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+
+        // 1. ArchiveBox end-to-end: metadata + tags + body index (prefilter & full-scan fallback).
+        let ab = "$base/ab"
+        std.sys.Fs.make_dir_all("$ab/data/archive/100.0")?
+        std.sys.Fs.make_dir_all("$ab/data/archive/200.0")?
+        std.sys.Fs.make_dir_all("$ab/automation/search")?
+        std.sys.Fs.write_atomic("$ab/data/archive/100.0/index.json", "{\"snapshot_id\":\"11111111-1111-1111-1111-111111111111\"}")?
+        std.sys.Fs.write_atomic("$ab/data/archive/100.0/output.html", "<p>Report 7000.12345 covers regional storage limits and local backup.</p>")?
+        std.sys.Fs.write_atomic("$ab/data/archive/200.0/index.json", "{\"snapshot_id\":\"22222222-2222-2222-2222-222222222222\"}")?
+        std.sys.Fs.write_atomic("$ab/data/archive/200.0/output.html", "<p>Remote restore from 2004. Invalid report ID: 7000.abcd.</p>")?
+        let changes = Map.new<str, i64>()
+        changes.insert("100.0", 100)
+        changes.insert("200.0", 200)
+        write_changes("$ab/automation/search/text.sqlite3", false, "$ab/data/archive", changes, Map.new<str, i64>())?
+
+        {
+            let meta = bsqlite.Database.open_rw("$ab/data/index.sqlite3")?
+            defer bsqlite.Database.close(move meta)
+            let _ = meta.exec("CREATE TABLE core_snapshot(id TEXT PRIMARY KEY, timestamp TEXT, title TEXT, url TEXT, added TEXT); CREATE TABLE core_tag(id INTEGER PRIMARY KEY, name TEXT); CREATE TABLE core_snapshot_tags(snapshot_id TEXT, tag_id INTEGER); INSERT INTO core_snapshot VALUES('11111111111111111111111111111111','100.0','Storage Report','https://example.org/reports/7000.12345','2026-01-02'); INSERT INTO core_snapshot VALUES('22222222222222222222222222222222','200.0','Restore Notes','file:///Users/me/private/restore.html','2026-01-01'); INSERT INTO core_tag VALUES(1,'sample-index'); INSERT INTO core_snapshot_tags VALUES('22222222222222222222222222222222',1);")?
+        }
+
+        // Prefiltered regex rejects trigram false positive (`7000.abcd`) via regex verification.
+        let r1 = search_at_spec(ab, compile_query("7000\\.\\d{5}", true), false)?
+        assert r1.contains("Storage Report") && !r1.contains("Restore Notes")
+
+        // Inline /pattern/ syntax works without explicit regex flag.
+        let r2 = search_at(ab, "/regional.*storage/", false)?
+        assert r2.contains("Storage Report") && !r2.contains("Restore Notes")
+
+        // Disjunction prefilter matches both snapshots across branches.
+        let r3 = search_at_spec(ab, compile_query("(local|remote).*(backup|restore)", true), false)?
+        assert r3.contains("Storage Report") && r3.contains("Restore Notes")
+
+        // Full-scan fallback (no >= 3-char literal) matches `\b200\d\b` in body.
+        let r4 = search_at_spec(ab, compile_query("\\b200\\d\\b", true), false)?
+        assert !r4.contains("Storage Report") && r4.contains("Restore Notes")
+
+        // Regex matches tags as well.
+        let r5 = search_at_spec(ab, compile_query("sample-[a-z]+", true), false)?
+        assert !r5.contains("Storage Report") && r5.contains("Restore Notes")
+
+        // Private saved=true skips matching local file:/// URLs.
+        let r6 = search_at_spec(ab, compile_query("Users/me/private", true), true)?
+        assert r6 == ""
+
+        // Preview excerpt centers on regex match.
+        let p1 = preview_text_in_spec(ab, "11111111111111111111111111111111", compile_query("7000\\.\\d+", true))?
+        assert p1.contains("7000.12345")
+
+        // 2. Folder mode end-to-end: prefiltered + full-scan fallback + inline /pattern/ + preview.
+        let (docs, cache) = ("$base/docs", "$base/cache")
+        std.sys.Fs.make_dir_all(docs)?
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.write_atomic("$docs/a.md", "# Alpha Note\n\nCode 9912-XY and storage report.\n")?
+        std.sys.Fs.write_atomic("$docs/b.txt", "Plain 9912-99 without storage.\n")?
+        let resolved = std.sys.Fs.resolve(docs)?
+        let idx = "$cache/text.sqlite3"
+        let _ = folder_refresh_locked(resolved, cache, false)?
+
+        let f1 = folder_search_at_spec(idx, compile_query("9912-[A-Z]{2}", true))?
+        assert f1.contains("Alpha Note") && !f1.contains("b.txt")
+        let f2 = folder_search_at(idx, "/\\b9912-\\d{2}\\b/")?
+        assert !f2.contains("Alpha Note") && f2.contains("b.txt")
+        let fp = folder_preview_at_spec(resolved, idx, folder_id("a.md"), compile_query("stor\\w+", true))?
+        assert fp.contains("storage report")
+    }
+}

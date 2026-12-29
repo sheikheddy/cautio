@@ -1,4 +1,5 @@
 .blood/
+/.b2-link-*/
 *.exe
 *.dll
 *.pdb
