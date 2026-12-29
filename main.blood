@@ -1,0 +1,317 @@
+namespace cautio
+// Sanitize C0/C1 controls in one pass per field, without nested SQL replace().
+priv fn clean_field(input: str) -> str {
+    let out = "";
+    let at: u64 = 0;
+    let start: u64 = 0;
+    while at < input.len() {
+        let byte = input.byte(at);
+        let c1 = byte == 194 && at + 1 < input.len() && input.byte(at + 1) < 160;
+        if byte < 32 || byte == 127 || c1 {
+            out.push(input[start..at]);
+            out.push(" ");
+            if c1 { at = at + 1; }
+            start = at + 1;
+        }
+        at = at + 1;
+    }
+    if start == 0 { return input.clone(); }
+    out.push(input[start..input.len()]);
+    out
+}
+
+priv fn archive_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME").unwrap_or("");
+    std.sys.Env.var("ARCHIVEBOX_DIR").unwrap_or("$home/archivebox")
+}
+
+priv fn has_index(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("$root/automation/search/text.sqlite3")?
+}
+
+// ArchiveBox may checkpoint its WAL while a reader opens or pins a snapshot.
+// Release the whole read transaction before retrying. Never retry writes.
+priv fn retry_read(ns: u64) fails { bsqlite.Error } {
+    if ns > 128000000 { fail bsqlite.Error.Busy }
+    let flag = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move flag)
+    let _ = flag.wait_timeout(ns)
+}
+
+// Keep both handles read-only. A body search returns hyphenated UUIDs, while
+// ArchiveBox stores the corresponding 32 hex digits in core_snapshot.
+priv fn body_matches(root: str, query: str, mut ids: Set<str>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open("$root/automation/search/text.sqlite3")?
+    defer bsqlite.Database.close(move db)
+    let escaped = query.replace("\"", "\"\"")
+    let rows = db.query_params("SELECT id FROM pages WHERE body MATCH ?", [bsqlite.OwnedVal.text("\"$escaped\"")])?
+    for row in rows.rows {
+        let .Some(uuid) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+        let _ = ids.insert(uuid.replace("-", ""))
+    }
+}
+
+// Private collections are outside the web mounts. Resolve by actual snapshot
+// ID so neither a URL from the web nor a timestamp can select a local file.
+priv fn has_library(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists("$root/data/index.sqlite3")?
+}
+
+priv fn saved_url(root: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if !has_library(root)? { return "" }
+    let db = bsqlite.Database.open("$root/data/index.sqlite3")?
+    defer bsqlite.Database.close(move db)
+    let meta = db.query_params("SELECT url FROM core_snapshot WHERE id=?", [bsqlite.OwnedVal.text(id)])?
+    if meta.is_empty() { return "" }
+    let link = meta.rows[0].vals[0].as_str().unwrap_or("")
+    if !link.starts_with("file:///") { fail bsqlite.Error.Corrupt }
+    clean_field(link)
+}
+
+priv fn locate(root: str, id: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    for path in ["$root/recovery", "$root/htu"] {
+        let url = saved_url(path, id)?
+        if url != "" { return (path.clone(), url) }
+    }
+    (root.clone(), "")
+}
+
+priv fn search_in(root: str, query: str, scope: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let out = std.text.Builder.new()
+    let all = scope == "all"
+    if all && query.trim() == "" && has_library(root)? { out.push_str(search_at(root, query, false)?) }
+    if (all || scope == "recovery") && has_library("$root/recovery")? {
+        out.push_str(search_at("$root/recovery", query, true)?)
+    }
+    if all && query.trim() != "" && has_library(root)? { out.push_str(search_at(root, query, false)?) }
+    if (all || scope == "history") && has_library("$root/htu")? {
+        out.push_str(search_at("$root/htu", query, true)?)
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn search(query: str, scope: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    search_in(archive_root(), query, scope)?
+}
+
+priv fn search_at(root: str, query: str, saved: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let pause: u64 = 4000000
+    loop {
+        try { return search_at_once(root, query, saved)? } catch {
+            bsqlite.Error.Busy => { retry_read(pause)?; pause = pause * 2 },
+            e => fail e,
+        }
+    }
+}
+
+priv fn search_at_once(root: str, query: str, saved: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let ids = Set.new<str>()
+    if std.text.char_count(query.trim()) >= 3 && has_index(root)? {
+        body_matches(root, query, mut ids)?
+    }
+    let db = bsqlite.Database.open("$root/data/index.sqlite3")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let q = if query.trim() == "" { "" } else { std.text.ascii_lower_str(query) }
+    if q != "" {
+        let tags = db.query_params("SELECT st.snapshot_id FROM core_snapshot_tags st JOIN core_tag t ON t.id=st.tag_id WHERE instr(lower(t.name),?)>0", [bsqlite.OwnedVal.text(q)])?
+        for row in tags.rows {
+            let .Some(id) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+            let _ = ids.insert(move id)
+        }
+    }
+    let rows = db.query("SELECT id,timestamp,title,url FROM core_snapshot ORDER BY added DESC")?
+    let out = std.text.Builder.new()
+    for row in rows.rows {
+        let .Some(id) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+        let .Some(stamp) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
+        let title = row.vals[2].as_str().unwrap_or("")
+        let .Some(url) = row.vals[3].as_str() else { fail bsqlite.Error.Corrupt }
+        // Private file URLs share an absolute home directory. Match the original URL in the body.
+        if q != "" && !ids.contains(id) && !std.text.ascii_lower_str(title).contains(q) &&
+            (saved || !std.text.ascii_lower_str(url).contains(q)) && !std.text.ascii_lower_str(stamp).contains(q) {
+            continue
+        }
+        out.push_str(clean_field(id))
+        out.push_str("\t")
+        out.push_str(clean_field(stamp))
+        out.push_str("\t")
+        out.push_str(if title == "" { "(untitled)" } else { clean_field(title) })
+        out.push_str("\t")
+        out.push_str(clean_field(url))
+        out.push_str("\n")
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn excerpt(root: str, stamp: str, id: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    if !has_index(root)? { return "(Metadata only. Run cautio index to build full-text search.)" }
+    let db = bsqlite.Database.open("$root/automation/search/text.sqlite3")?
+    defer bsqlite.Database.close(move db)
+    // scanned.stamp has an index. pages.id is explicitly UNINDEXED.
+    let found = db.query_params("SELECT rowid FROM scanned WHERE stamp=?", [bsqlite.OwnedVal.text(stamp)])?
+    if found.is_empty() { return "(No indexed body text)" }
+    let row = db.query_params("SELECT id,substr(body,max(1,instr(lower(body),lower(?))-400),3200) FROM pages WHERE rowid=?",
+        [bsqlite.OwnedVal.text(query), found.rows[0].vals[0].clone()])?
+    if row.is_empty() || row.rows[0].vals[0].as_str().unwrap_or("").replace("-", "") != id {
+        return "(No indexed body text)"
+    }
+    clean_field(row.rows[0].vals[1].as_str().unwrap_or(""))
+}
+
+priv fn preview_text_in(base: str, id: str, query: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let pause: u64 = 4000000
+    loop {
+        try { return preview_text_once(base, id, query)? } catch {
+            bsqlite.Error.Busy => { retry_read(pause)?; pause = pause * 2 },
+            e => fail e,
+        }
+    }
+}
+
+priv fn preview_text(id: str, query: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    preview_text_in(archive_root(), id, query)?
+}
+
+priv fn preview_text_once(base: str, id: str, query: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if id.len() != 32 { return "No snapshot selected\n" }
+    let (root, private_link) = locate(base, id)?
+    let db = bsqlite.Database.open("$root/data/index.sqlite3")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let key = [bsqlite.OwnedVal.text(id)]
+    let meta = db.query_params("SELECT timestamp,title,url FROM core_snapshot WHERE id=?", key)?
+    if meta.is_empty() { return "Snapshot no longer exists\n" }
+    let row = meta.rows[0].vals
+    let .Some(stamp) = row[0].as_str() else { fail bsqlite.Error.Corrupt }
+    let text = clean_field(row[1].as_str().unwrap_or(""))
+    let title = if text == "" { "(untitled)" } else { text }
+    let url = clean_field(row[2].as_str().unwrap_or(""))
+    let tags = db.query_params("SELECT t.name FROM core_snapshot_tags st JOIN core_tag t ON t.id=st.tag_id WHERE st.snapshot_id=? ORDER BY t.name", key)?
+    let names = Vec.new<str>()
+    for r in tags.rows { names.push(clean_field(r.vals[0].as_str().unwrap_or(""))) }
+    let labels = if names.is_empty() { "(none)" } else { std.text.join(names, ", ") }
+    let body = excerpt(root, stamp, id, query)?
+    let location = if private_link == "" && !url.starts_with("file:///") { "Original" } else { "Local backup" }
+    let time = clean_field(stamp)
+    "$title\n$location: $url\nSnapshot: $time\nTags: $labels\n\nIndexed text excerpt:\n$body\n"
+}
+
+priv fn preview(id: str, query: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let text = preview_text(id, query)?
+    std.sys.Stdio.write_out(text)?
+}
+
+priv fn ui_source(source: SourceMode, scope: str, initial: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, bsqlite.Error } {
+    match source {
+        SourceMode.ArchiveBox { root } => {
+            run_archive_picker(root, scope, initial)?
+        }
+        SourceMode.Folder { root } => {
+            folder_ensure_ready(root)?
+            run_folder_picker(root, initial)?
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    let args = std.os.args();
+    if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+        std.sys.Stdio.write_out("cautio [DIR] [QUERY]           Search ArchiveBox or any local folder of HTML/PDF/Markdown/text\ncautio history [QUERY]         Browse optional local visit history\ncautio recovery [QUERY]        Browse optional local recovery records\ncautio search QUERY [DIR]      Search ArchiveBox or a local folder\ncautio search-history QUERY    Search only local history\ncautio search-recovery QUERY   Search only recovery records\ncautio preview ID [QUERY]      Show a matching excerpt\ncautio stats                   Frequent queries over the past 30 days\ncautio stats clear             Clear the local query counts\ncautio index [DIR] | init      Build or refresh the full-text index\nCAUTIO_DIR / ARCHIVEBOX_DIR selects the target library; CAUTIO_LOG_QUERIES=0 disables query counting\n")?;
+    } else if args.len() > 0 && args[0] == "stats" {
+        if args.len() == 1 { show_stats(false)?; }
+        else if args.len() == 2 && args[1] == "clear" { show_stats(true)?; }
+        else { std.sys.Stdio.write_out("Usage: cautio stats [clear]\n")?; }
+    } else if args.len() > 0 && (args[0] == "index" || args[0] == "init") {
+        let dir_arg = if args.len() > 1 { args[1] } else { "" };
+        match resolve_source(dir_arg)? {
+            SourceMode.ArchiveBox { root } => { refresh_in(root)?; }
+            SourceMode.Folder { root } => {
+                let st = folder_refresh(root, false)?;
+                std.sys.Stdio.write_out("Folder index ready for $root. Indexed ${st.total} files (updated ${st.updated}, removed ${st.removed}).\n")?;
+            }
+        }
+    } else if args.len() > 0 && args[0] == "preview" {
+        let id = if args.len() > 1 { args[1] } else { "" };
+        let query = if args.len() > 2 { args[2] } else { "" };
+        match resolve_source("")? {
+            SourceMode.ArchiveBox { root } => {
+                let text = preview_text_in(root, id, query)?;
+                std.sys.Stdio.write_out(text)?;
+            }
+            SourceMode.Folder { root } => {
+                folder_ensure_ready(root)?;
+                let text = folder_preview_text(root, id, query)?;
+                std.sys.Stdio.write_out(text)?;
+            }
+        }
+    } else if args.len() > 0 && (args[0] == "search" || args[0] == "search-recovery" || args[0] == "search-history" || args[0] == "--picker") {
+        let reload = args[0] == "--picker";
+        let kind = if reload && args.len() > 1 { args[1] } else { args[0] };
+        let scope = if kind == "search-recovery" || kind == "recovery" { "recovery" }
+                    else if kind == "search-history" || kind == "history" { "history" } else { "all" };
+        let offset: u64 = if reload { 2 } else { 1 };
+        let query = if args.len() > offset { args[offset] } else { "" };
+        if !reload && scope == "all" {
+            let dir_arg = if args.len() > 2 { args[2] } else { "" };
+            let src = resolve_source(dir_arg)?;
+            match src {
+                SourceMode.ArchiveBox { root } => {
+                    let started = std.perf.now_ns();
+                    let rows = try { search_in(root, query, "all")? } catch {
+                        e => {
+                            std.sys.Stdio.write_out("!\tSEARCH ERROR\n")?;
+                            fail e
+                        },
+                    };
+                    if std.sys.Env.var("FZF_QUERY").is_none() { completed(query, "all", rows, started); }
+                    std.sys.Stdio.write_out(rows)?;
+                }
+                SourceMode.Folder { root } => {
+                    folder_ensure_ready(root)?;
+                    let rows = try { folder_search(root, query)? } catch {
+                        e => {
+                            std.sys.Stdio.write_out("!\tSEARCH ERROR\n")?;
+                            fail e
+                        },
+                    };
+                    std.sys.Stdio.write_out(rows)?;
+                }
+            }
+        } else {
+            let started = std.perf.now_ns();
+            let rows = try { search(query, scope)? } catch {
+                e => {
+                    std.sys.Stdio.write_out("!\tSEARCH ERROR\n")?;
+                    fail e
+                },
+            };
+            // Pickers opened before this build still invoke the public search action on
+            // each change. fzf provides FZF_QUERY to every reload child.
+            if !reload && std.sys.Env.var("FZF_QUERY").is_none() { completed(query, scope, rows, started); }
+            std.sys.Stdio.write_out(rows)?;
+        }
+    } else if args.len() > 0 && (args[0] == "recovery" || args[0] == "history") {
+        let base = archive_root();
+        let path = if args[0] == "recovery" { "$base/recovery" } else { "$base/htu" };
+        if has_library(path)? {
+            provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+                ui_source(SourceMode.ArchiveBox { root: base }, args[0], if args.len() > 1 { args[1] } else { "" })?;
+            }
+        } else {
+            std.sys.Stdio.write_out("No such private collection here.\n")?;
+        }
+    } else if args.len() > 0 && folder_is_dir(args[0]) {
+        let src = resolve_source(args[0])?;
+        let initial = if args.len() > 1 { args[1] } else { "" };
+        provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+            ui_source(src, "all", initial)?;
+        }
+    } else {
+        let src = resolve_source("")?;
+        let initial = if args.len() > 0 { args[0] } else { "" };
+        provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+            ui_source(src, "all", initial)?;
+        }
+    }
+}

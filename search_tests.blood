@@ -1,0 +1,43 @@
+namespace cautio
+
+test "cautio: controls in metadata cannot add columns, rows or terminal escapes" {
+    assert clean_field("A\tB\nC\rD") == "A B C D"
+    let escape = std.text.from_scalar(27)
+    assert clean_field("one${escape}two") == "one two"
+    assert clean_field("Café 中文 🐈") == "Café 中文 🐈"
+}
+
+test "cautio: insert, change and remove a snapshot in a private generation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-test")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let archive = "$root/data/archive"
+        let dir = "$root/automation/search"
+        let file = "$dir/text.sqlite3"
+        std.sys.Fs.make_dir_all("$archive/1")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$archive/1/index.json", "{\"snapshot_id\":\"11111111-2222-3333-4444-555555555555\"}")?
+        std.sys.Fs.write_atomic("$archive/1/output.html", "<b>2412.14093</b><script>hidden</script> Café")?
+        let changes = Map.new<str, i64>()
+        changes.insert("1", 123)
+        let empty = Map.new<str, i64>()
+        write_changes(file, false, archive, changes, empty)?
+        let ids = Set.new<str>()
+        body_matches(root, "2412.14093", mut ids)?
+        assert ids.contains("11111111222233334444555555555555")
+        ids = Set.new<str>()
+        body_matches(root, "hidden", mut ids)?
+        assert ids.is_empty()
+        std.sys.Fs.write_atomic("$archive/1/htmltotext.txt", "replacement text")?
+        changes.insert("1", 456)
+        write_changes(file, true, archive, changes, empty)?
+        body_matches(root, "2412.14093", mut ids)?
+        assert ids.is_empty()
+        body_matches(root, "replacement", mut ids)?
+        assert ids.len() == 1
+        assert previous(file)?.lookup("1") == .Some(456)
+        write_changes(file, true, archive, empty, changes)?
+        assert previous(file)?.len() == 0
+    }
+}

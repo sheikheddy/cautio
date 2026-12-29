@@ -1,0 +1,255 @@
+diff --git a/pkg/bsqlite/README.md b/pkg/bsqlite/README.md
+index 8836044..e373b6a 100644
+--- a/pkg/bsqlite/README.md
++++ b/pkg/bsqlite/README.md
+@@ -45,7 +45,7 @@ Controls: `BEGIN/COMMIT/ROLLBACK`, `SAVEPOINT/RELEASE/ROLLBACK TO` (up to 64 sav
+ 
+ Format follows SQLite 3: 100-byte header (page size 1→65536, format 1–2, `usable >= 480`, schema format 1–4, UTF-8), B-trees with overflow chains, and `sqlite_schema` parsing (`STRICT`, `WITHOUT ROWID`, `INTEGER PRIMARY KEY`, `COLLATE`, `DEFAULT`, generated columns, indexes, views). `-wal` verification streams with a bounded `page -> frame` map; hot rollback journals overlay read-only. Writes require UTF-8, schema format 4 or empty, `usable >= 480`, no auto-vacuum; reserved trailers are preserved; unsupported schema objects (expression indexes, non-FTS5 virtual tables) are refused on write.
+ 
+-**Supported:** SELECT/VALUES/non-recursive WITH, joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER` (including `string_agg` without `ORDER BY`), 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, using `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside aggregates, `json_group_array`, `json_group_object`, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
++**Supported:** SELECT/VALUES/non-recursive WITH, joins, set ops, subqueries (plus plain per-row correlated SELECT projection subqueries), `BINARY`/`NOCASE`/`RTRIM`, `GLOB`/`NOT GLOB`, grouping/ordering/limits, aggregates with `FILTER` (including `string_agg` without `ORDER BY`), 11 built-in window functions, SQLite scalar/JSON1/date-time functions, built-in unqualified `json_each`/`json_tree` table-valued functions (text/JSON5, including lateral joins; predicates on hidden `json`/`root` columns act as post-filters), `RETURNING`, conflict policies, upserts, foreign keys, `ALTER TABLE`, triggers, views, `VACUUM` / `VACUUM MAIN`. **Unsupported:** `WITH RECURSIVE`, `RIGHT`/`FULL`/`NATURAL` joins, `REGEXP`, `MATCH` outside non-negated FTS5 queries (including `NOT MATCH` and schema expressions), custom collations, virtual tables (except FTS5 — default content-bearing, contentless `content=''` with `contentless_delete=0|1`, and external-content `content='...'` / `content_rowid='...'`, supporting UNINDEXED columns and either trigram (default options) or `[porter] [unicode61 [remove_diacritics 0|1|2]]` with `columnsize=1` and `detail=full`; other options such as `prefix=` fail — and the built-in `json_each`/`json_tree` TVFs), UTF-16, `VACUUM INTO` / `VACUUM <other>`, `ATTACH`/`DETACH`, `ANALYZE`, `EXPLAIN` (including `EXPLAIN QUERY PLAN`), `ORDER BY` inside aggregates, `json_group_array`, `json_group_object`, `json_pretty`, `jsonb_*`, super-journal, general correlated subqueries (beyond plain per-row SELECT projections); TEMP objects and trigger-body restrictions apply.
+ 
+ **Durability:** `PRAGMA foreign_keys` defaults OFF per connection and must be toggled outside transactions (changing it inside one is a no-op); deferred checks run at `COMMIT`, transaction-opening `RELEASE`, or autocommit completion (including `RETURNING` reset/finish), and toggling `defer_foreign_keys` off mid-transaction can forget violations. WAL commits flush every commit by default (and under explicit `FULL`/`EXTRA`). `synchronous=NORMAL` defers the WAL commit flush to checkpoint (**can lose recent commits on power failure**) and in `DELETE` mode omits the pre-arm journal sync and the post-unlink directory sync. `OFF` behaves like `NORMAL` in WAL mode (skips the per-commit drain; checkpoints still drain the log) and performs no syncs in `DELETE` mode. `fullfsync` defaults `OFF` (`fdatasync` on Linux; `F_BARRIERFSYNC` or `fsync` on macOS); when `ON` and a per-commit WAL drain runs (i.e. default/`FULL`/`EXTRA`, not `NORMAL` or `OFF`), it upgrades that drain to `fsync` on Linux or `F_FULLFSYNC` on macOS.
+ 
+diff --git a/pkg/bsqlite/fts5/dml_match.blood b/pkg/bsqlite/fts5/dml_match.blood
+index 5453e0a..c825e6f 100644
+--- a/pkg/bsqlite/fts5/dml_match.blood
++++ b/pkg/bsqlite/fts5/dml_match.blood
+@@ -36,10 +36,13 @@ priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u32, mut terms: FtsT
+     let at: u64 = 0
+     let pos: u32 = 0
+     while fts_next_token(cfg, raw, mut at, mut tok, mut retained)? {
+-        charge(mut retained, 40)?
++        // Trigrams have one occurrence per codepoint. Budget two 12-byte
++        // FtsDocTok slots for vector growth and count owned keys only once.
++        charge(mut retained, if cfg.trigram { 24 } else { 40 })?
+         let id = match terms.ids.index_of_slice_opt(tok.view_of()) {
+             .Some(i) => i,
+             .None => {
++                if cfg.trigram { charge(mut retained, 96 + tok.len())? }
+                 bytes += 12 + tok.len()
+                 terms.ids.put(tok.clone(), 0u8)
+             }
+@@ -49,14 +52,15 @@ priv fn fts_index_column(cfg: FtsTokenizer, raw: [u8], col: u32, mut terms: FtsT
+     }
+ }
+ 
+-priv fn fts_build_doc_terms(tok_cfg: FtsTokenizer, rowid: i64, vals: [OwnedVal], ncols: u64, mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
++priv fn fts_build_doc_terms(ft: FtsTable, rowid: i64, vals: [OwnedVal], ncols: u64, mut terms: FtsTerms, mut lens: Vec<u64>) -> u64 fails { Error } {
++    let tok_cfg = ft.tokenizer
+     let occs: Vec<FtsDocTok> = []
+     let retained: u64 = 0
+     // Even a tokenless document changes the averages and must be flushed.
+     let bytes: u64 = 1
+     for ci in 0..ncols {
+         let start = occs.len()
+-        if ci < vals.len {
++        if ci < vals.len && !ft.unindexed[ci] {
+             match vals[ci] {
+                 .Text(raw) | .Blob(raw) => fts_index_column(tok_cfg, raw.view_of(), ci.to_u32(), mut terms, mut occs, mut retained, mut bytes)?,
+                 .Null => (),
+@@ -141,7 +145,7 @@ priv fn fts_insert_row(
+         fail Error.Constraint
+     }
+     let lens: Vec<u64> = Vec.with_capacity(ncols)
+-    let bytes = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
++    let bytes = fts_build_doc_terms(ft, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+     if avg.n_row >= std.i64.MAX.to_u64() { fail Error.Full }
+     avg.n_row += 1
+     let ci: u64 = 0
+@@ -232,7 +236,7 @@ priv fn fts_apply_insert(
+                     }
+                     let lens: Vec<u64> = Vec.with_capacity(ncols)
+                     let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+-                    let _ = fts_build_doc_terms(ft.tokenizer, id, row.vals.view_of(), ncols, mut terms, mut lens)?
++                    let _ = fts_build_doc_terms(ft, id, row.vals.view_of(), ncols, mut terms, mut lens)?
+                     let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+                     if avg.n_row < 1 { fail Error.Corrupt }
+                     let ci: u64 = 0
+@@ -307,7 +311,7 @@ priv fn fts_apply_delete(
+             }
+             let lens: Vec<u64> = Vec.with_capacity(ncols)
+             let terms = FtsTerms { ids: std.SecureMap.with_key<Vec<u8>, u8>(p.hash_key), delete: true }
+-            let _ = fts_build_doc_terms(ft.tokenizer, id, vals.view_of(), ncols, mut terms, mut lens)?
++            let _ = fts_build_doc_terms(ft, id, vals.view_of(), ncols, mut terms, mut lens)?
+             let avg = fts_read_avg(mut p, sh, ncols, mut tmp.decode)?
+             if avg.n_row < 1 { fail Error.Corrupt }
+             let ci: u64 = 0
+diff --git a/pkg/bsqlite/fts5/fts5.blood b/pkg/bsqlite/fts5/fts5.blood
+index adf3a3f..6f332a4 100644
+--- a/pkg/bsqlite/fts5/fts5.blood
++++ b/pkg/bsqlite/fts5/fts5.blood
+@@ -5,11 +5,11 @@ namespace bsqlite
+ //
+ // Supported DDL:
+ //   CREATE VIRTUAL TABLE [IF NOT EXISTS] [main.]name USING fts5(
+-//       col1, col2, ...
++//       col1 [UNINDEXED], col2 [UNINDEXED], ...
+ //       [, content='' | content='base_table']
+ //       [, content_rowid='id_col']
+ //       [, contentless_delete=0 | 1]
+-//       [, tokenize='[porter] [unicode61 [remove_diacritics 0|1|2]]']
++//       [, tokenize='trigram' | '[porter] [unicode61 [remove_diacritics 0|1|2]]']
+ //       [, columnsize=1]
+ //       [, detail=full]
+ //   )
+@@ -42,6 +42,7 @@ priv enum FtsContent {
+ struct FtsTable {
+     name: str,
+     cols: Vec<str>,
++    unindexed: Vec<bool>,
+     content: FtsContent,
+     content_rowid: str,
+     tokenizer: FtsTokenizer = FtsTokenizer {},
+@@ -487,23 +488,48 @@ priv fn fts_push_utf8_trunc(mut out: Vec<u8>, cp: u32) {
+     }
+ }
+ 
+-/// Tokenize UTF-8 bytes using SQLite `unicode61` (`remove_diacritics` 0/1/2)
++/// Tokenize UTF-8 bytes using SQLite `trigram` or `unicode61` (`remove_diacritics` 0/1/2)
+ /// with optional `porter` stemming. Each emitted token is prefixed with `0x30`
+ /// ('0') and truncated to 32,768 payload bytes before stemming.
+ priv fn fts_tokenize_with(cfg: FtsTokenizer, bytes: [u8], mut out: Vec<Vec<u8>>, mut retained: u64) fails { Error } {
+     let cur: Vec<u8> = []
+     let i: u64 = 0
+     while fts_next_token(cfg, bytes, mut i, mut cur, mut retained)? {
++        if cfg.trigram { charge(mut retained, 32 + cur.len())? }
+         out.push(move cur)
+         cur = []
+     }
+ }
+ 
++// unicode61 omits these 27 non-word characters from its fold table. In a
++// trigram they are ordinary input, so apply the full SQLite simple fold.
++priv fn fts_trigram_fold(cp: u32) -> u32 {
++    if cp == 0x345u32 { return 0x3b9u32 }
++    if cp >= 0x24b6u32 && cp <= 0x24cfu32 { return cp + 26u32 }
++    fts_fold_cp_mode(cp, 0u8)
++}
++
+ // The indexer reuses one buffer across tokens; query tokens keep their own.
+ priv fn fts_next_token(cfg: FtsTokenizer, bytes: [u8], mut i: u64, mut cur: Vec<u8>, mut retained: u64) -> bool fails { Error } {
+     let strip_marks = cfg.remove_diacritics != 0u8
+     cur.clear()
+     cur.push(FTS_TERM_PREFIX)
++    if cfg.trigram {
++        // A token spans three Unicode characters, including space and punctuation.
++        // Advance by just one character so consecutive tokens overlap.
++        let at = i
++        for k in 0..3 {
++            while at < bytes.len && bytes[at] == 0u8 { at += 1 }
++            if at == bytes.len { return false }
++            let (cp, next) = fts_decode_utf8(bytes, at)
++            if k == 0 { i = next }
++            at = next
++            fts_push_utf8_trunc(mut cur, fts_trigram_fold(cp))
++        }
++        // A query keeps this token. A writer reuses cur and retains only
++        // distinct keys plus the packed occurrences charged by fts_index_column.
++        return true
++    }
+     while i < bytes.len {
+         let b0 = bytes[i]
+         if b0 < 0x80u8 {
+@@ -583,6 +609,10 @@ priv fn fts_parse_tokenizer(val: str, at: u64) -> FtsTokenizer fails { Error } {
+         if words.len() > 16 { fail Error.Unsupported }
+     }
+     if words.len() == 0 { fail Error.Sql { at } }
++    if name_eq(words[0], "trigram") {
++        if words.len() != 1 { fail Error.Unsupported }
++        return FtsTokenizer { trigram: true, remove_diacritics: 0u8 }
++    }
+     let wi: u64 = 0
+     let porter = false
+     if name_eq(words[wi], "porter") {
+@@ -651,6 +681,7 @@ priv fn fts_parse_ddl_if(sql: str) -> (FtsTable, bool) fails { Error } {
+     let items = split_items(b, open.off + 1, close)
+     if items.len() == 0 { fail Error.Unsupported }
+     let cols: Vec<str> = []
++    let unindexed: Vec<bool> = []
+     let content = ""
+     let has_content = false
+     let content_rowid = "rowid"
+@@ -707,7 +738,14 @@ priv fn fts_parse_ddl_if(sql: str) -> (FtsTable, bool) fails { Error } {
+                 fail Error.Unsupported
+             }
+         } else {
+-            if t1.kind != TK_END && t1.off < item.1 { fail Error.Unsupported }
++            let skip = t1.kind != TK_END && t1.off < item.1
++            if skip {
++                if t1.kind != TK_IDENT || !name_eq(span_text(b, t1), "unindexed") { fail Error.Unsupported }
++                let _ = id.take()
++                let extra = id.peek()
++                if extra.kind != TK_END && extra.off < item.1 { fail Error.Unsupported }
++            }
++            unindexed.push(skip)
+             let col = span_text(b, t0)
+             if col.len == 0 || name_eq(col, name) || name_eq(col, "rank") ||
+                 name_eq(col, "rowid") || name_eq(col, "_rowid_") || name_eq(col, "oid") {
+@@ -738,7 +776,7 @@ priv fn fts_parse_ddl_if(sql: str) -> (FtsTable, bool) fails { Error } {
+     if content_rowid.len == 0 { content_rowid = "rowid" }
+     let canonical = ddl_canonical("CREATE VIRTUAL TABLE ", raw_text(b, q.name), b[tok_after(q.name)..(close + 1)])?
+     let shape = fts_build_shape(name, cols.view_of())
+-    (FtsTable { name, cols, content: move mode, content_rowid, tokenizer, sql: canonical, shape }, optional)
++    (FtsTable { name, cols, unindexed, content: move mode, content_rowid, tokenizer, sql: canonical, shape }, optional)
+ }
+ 
+ priv fn fts_parse_ddl(sql: str) -> FtsTable fails { Error } {
+diff --git a/pkg/bsqlite/fts5/fts5_tests.blood b/pkg/bsqlite/fts5/fts5_tests.blood
+index 7781adf..de2cfdf 100644
+--- a/pkg/bsqlite/fts5/fts5_tests.blood
++++ b/pkg/bsqlite/fts5/fts5_tests.blood
+@@ -134,7 +134,7 @@ test "fts5: DDL validation, collisions, introspection, and unsupported forms" {
+         defer Database.close(move db)
+ 
+         // Unsupported virtual table forms fail closed with Unsupported.
+-        assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='trigram')")) is .Err(.Unsupported)
++        assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='trigram bogus')")) is .Err(.Unsupported)
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='porter trigram')")) is .Err(.Unsupported)
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING rtree(id, x0, x1)")) is .Err(.Unsupported)
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, contentless_delete=1)")) is .Err(.Sql { .. })
+@@ -142,7 +142,7 @@ test "fts5: DDL validation, collisions, introspection, and unsupported forms" {
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='', contentless_delete=2)")) is .Err(.Sql { .. })
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', tokenize='unicode61 remove_diacritics 3')")) is .Err(.Sql { .. })
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', prefix='2')")) is .Err(.Unsupported)
+-        assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x UNINDEXED, content='t')")) is .Err(.Unsupported)
++        assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x UNINDEXED bogus, content='t')")) is .Err(.Unsupported)
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', columnsize=0)")) is .Err(.Unsupported)
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', detail=none)")) is .Err(.Unsupported)
+         assert (try db.exec("CREATE VIRTUAL TABLE vt USING fts5(x, content='t', unknown_opt=1)")) is .Err(.Unsupported)
+@@ -2065,3 +2065,23 @@ test "fts5: review fixes (rd0 leading diacritics, real rowid bounds, hidden col
+         fts_t_exec(mut db, "DROP TRIGGER tr_del_corr_sql")?
+     }
+ }
++
++test "fts5: trigram overlaps, Unicode, unindexed IDs and deletion" {
++    provide { std.sys.MemFs } {
++        let db = Database.open_writer("/tri.db", "/")?
++        defer Database.close(move db)
++        let _ = db.exec("CREATE VIRTUAL TABLE pages USING fts5(id UNINDEXED, body, tokenize='trigram'); INSERT INTO pages VALUES ('private-id', 'arXiv:2412.14093v2 Café 中💡日'), ('other','foo abc bcd here')")?
++        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM pages WHERE body MATCH '\"2412.14093\"'", [])?, [1])
++        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM pages WHERE pages MATCH '\"v:24\"'", [])?, [1])
++        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM pages WHERE body MATCH '\"CAFÉ 中💡日\"'", [])?, [1])
++        assert fts_t_row_count(mut db, "SELECT rowid FROM pages WHERE pages MATCH 'private'")? == 0
++        assert fts_t_row_count(mut db, "SELECT rowid FROM pages WHERE body MATCH 'ab'")? == 0
++        assert fts_t_row_count(mut db, "SELECT rowid FROM pages WHERE body MATCH 'abcd'")? == 0
++        assert fts_t_row_count(mut db, "SELECT rowid FROM pages WHERE body MATCH 'cafe'")? == 0
++        let _ = db.exec("INSERT INTO pages VALUES('third','ⒶⒷⓏ aͅb')")?
++        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM pages WHERE body MATCH 'ⓐⓑⓩ'", [])?, [3])
++        assert fts_t_rows_eq(fts_t_ids(mut db, "SELECT rowid FROM pages WHERE body MATCH 'aιb'", [])?, [3])
++        let _ = db.exec("DELETE FROM pages WHERE rowid=1")?
++        assert fts_t_row_count(mut db, "SELECT rowid FROM pages WHERE body MATCH 'arxiv'")? == 0
++    }
++}
+diff --git a/pkg/bsqlite/fts5/porter.blood b/pkg/bsqlite/fts5/porter.blood
+index c684a00..3264e42 100644
+--- a/pkg/bsqlite/fts5/porter.blood
++++ b/pkg/bsqlite/fts5/porter.blood
+@@ -7,6 +7,7 @@ priv const FTS_PORTER_MAX_TOKEN: u64 = 64
+ 
+ @derive(Copy, Eq)
+ priv struct FtsTokenizer {
++    trigram: bool = false,
+     porter: bool = false,
+     /// `0` = keep diacritics, `1` = remove simple (default), `2` = remove all.
+     remove_diacritics: u8 = 1u8,

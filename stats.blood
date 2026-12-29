@@ -1,0 +1,140 @@
+namespace cautio
+
+// Keep one counter per day, search scope and normalized term. No event stream.
+priv fn stat_term(input: str) -> str {
+    if input.len() > 128 || clean_field(input) != input { return "" }
+    let term = std.text.ascii_lower_str(normalize(input))
+    if term.len() < 2 || term.len() > 96 { return "" }
+    for blocked in ["@", "/", "\\", "?", "=", "#", "%", "&", ":", "token", "password", "passwd", "bearer", "secret", "auth", "session", "cookie", "api key", "api-key", "api_key", "apikey", "private key", "recovery code", "verification code", "one-time", "ghp_", "github_pat_", "sk-", "eyj", "akia", "otp", "ssh-", "passphrase", "pin code"] {
+        if term.contains(blocked) { return "" }
+    }
+    let digits: u64 = 0
+    for c in term.chars() {
+        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return "" }
+        if c >= 48 && c <= 57 { digits += 1 }
+    }
+    // Preserve ordinary arXiv identifiers while skipping other long digit strings.
+    if digits >= 6 {
+        let paper = (term.len() == 9 || term.len() == 10) && term.byte(4) == 46 && digits + 1 == term.len()
+        if !paper { return "" }
+    }
+    for word in term.split(" ") {
+        if word.len() >= 24 { return "" }
+    }
+    term
+}
+
+priv fn record_count(path: str, day: i64, scope: str, term: str, hits: i64, ms: i64) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if std.sys.Fs.exists(path)? && !(std.sys.Fs.stat(path)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.write_atomic(path, "")? }
+    {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.set_file_mode(fd, 384u32)?
+    }
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS counts(day INTEGER,scope TEXT,term TEXT,uses INTEGER,misses INTEGER,hits INTEGER,ms INTEGER,PRIMARY KEY(day,scope,term))")?
+    let misses: i64 = if hits == 0 { 1 } else { 0 }
+    let _ = db.exec_params("INSERT INTO counts VALUES(?,?,?,1,?,?,?) ON CONFLICT(day,scope,term) DO UPDATE SET uses=uses+1,misses=misses+excluded.misses,hits=hits+excluded.hits,ms=ms+excluded.ms",
+        [bsqlite.OwnedVal.Int(day), bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(term), .Int(misses), .Int(hits), .Int(ms)])?
+    let _ = db.exec_params("DELETE FROM counts WHERE day < ?", [bsqlite.OwnedVal.Int(day - 29)])?
+    let size = db.query("SELECT count(*) FROM counts")?
+    if size.rows[0].vals[0].as_i64().unwrap_or(0) > 4096 {
+        let _ = db.exec("DELETE FROM counts WHERE rowid IN (SELECT rowid FROM counts ORDER BY day,uses,rowid LIMIT 128)")?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn save_count(root: str, term: str, scope: str, hits: i64, ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    let dir = "$root/.cautio-local"
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir,448u32)? }
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail std.sys.io(.NotDir,dir) }
+    let today = std.sys.Clock.wall().ns / 86400000000000
+    std.sys.Fs.with_lock("$dir/stats.lock", .ExclusiveNonBlocking, || {
+        record_count("$dir/query-counts.sqlite3", today, scope, term, hits, ms)?
+    })?
+}
+
+// Only explicit CLI calls and accepted picker selections cross this boundary.
+// Failed logging is deliberately independent of search and preview.
+priv fn completed(query: str, scope: str, rows: str, started: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let elapsed = (std.perf.now_ns() - started) / 1000000
+    if std.sys.Env.var("CAUTIO_LOG_QUERIES").unwrap_or("1") == "0" { return }
+    let term = stat_term(query)
+    if term == "" { return }
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        if rows.byte(i) == 10 { n += 1 }
+        i += 1
+    }
+    let _ = try { save_count(archive_root(),term,scope,n,elapsed.to_i64())?; true } catch { _ => false }
+}
+
+priv fn report_counts(path: str, day: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let totals = db.query_params("SELECT coalesce(sum(uses),0),coalesce(sum(misses),0) FROM counts WHERE day >= ?",[bsqlite.OwnedVal.Int(day - 29)])?
+    let total = totals.rows[0].vals[0].as_i64().unwrap_or(0)
+    let no_hits = totals.rows[0].vals[1].as_i64().unwrap_or(0)
+    let rows = db.query_params("SELECT scope,term,sum(uses),sum(misses),sum(hits)/sum(uses),sum(ms)/sum(uses) FROM counts WHERE day >= ? GROUP BY scope,term HAVING sum(uses)>=2 ORDER BY sum(uses) DESC,sum(ms) DESC,term LIMIT 20",[bsqlite.OwnedVal.Int(day - 29)])?
+    let out = "Local searches over 30 days · $total counted · $no_hits without results\n"
+    if rows.is_empty() { out.push("No repeated queries in this window.\n"); return out }
+    out.push("Uses\tMisses\tAvgHits\tAvgMs\tScope\tQuery\n")
+    for row in rows.rows {
+        let scope = clean_field(row.vals[0].as_str().unwrap_or(""))
+        let term = clean_field(row.vals[1].as_str().unwrap_or(""))
+        let n = row.vals[2].as_i64().unwrap_or(0)
+        let misses = row.vals[3].as_i64().unwrap_or(0)
+        let hits = row.vals[4].as_i64().unwrap_or(0)
+        let ms = row.vals[5].as_i64().unwrap_or(0)
+        out.push("$n\t$misses\t$hits\t$ms\t$scope\t$term\n")
+    }
+    out
+}
+
+priv fn show_stats(clear: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let root = archive_root()
+    let dir = "$root/.cautio-local"
+    let path = "$dir/query-counts.sqlite3"
+    if !std.sys.Fs.exists(path)? { std.sys.Stdio.write_out("No local search counts yet.\n")?; return }
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) || !(std.sys.Fs.stat(path)?.kind is .File) { fail std.sys.io(.Invalid, path) }
+    let day = std.sys.Clock.wall().ns / 86400000000000
+    std.sys.Fs.with_lock("$dir/stats.lock", .ExclusiveNonBlocking, || {
+        if clear {
+            std.sys.Fs.remove(path)?
+            std.sys.Stdio.write_out("Local query counts cleared.\n")?
+        } else {
+            std.sys.Stdio.write_out(report_counts(path, day)?)?
+        }
+    })?
+}
+
+test "cautio filters sensitive terms and groups whitespace and case" {
+    assert stat_term("  Paper  Titles ") == "paper titles"
+    assert stat_term("someone@example.org") == ""
+    assert stat_term("https://example.org/?key=123") == ""
+    assert stat_term("012345") == ""
+    assert stat_term("2412.14093") == "2412.14093"
+    assert stat_term("secret test") == ""
+    assert stat_term("first\nsecond") == ""
+}
+
+test "cautio query counters create on first call and expire the first day" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-counts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let db = "$root/counters.sqlite3"
+        record_count(db, 100, "all", "example", 2, 30)?
+        record_count(db, 101, "all", "example", 0, 40)?
+        let totals = report_counts(db, 101)?
+        assert totals.contains("2 counted")
+        assert totals.contains("1 without results")
+        assert totals.contains("example")
+        record_count(db, 130, "history", "different", 1, 5)?
+        assert report_counts(db, 130)?.contains("2 counted")
+        assert !report_counts(db, 130)?.contains("example")
+    }
+}

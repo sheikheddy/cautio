@@ -1,0 +1,110 @@
+namespace cautio
+
+// The web backend reads immutable generations. Only the staged file is writable.
+priv fn previous(index: str) -> Map<str, i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(index)?
+    defer bsqlite.Database.close(move db)
+    let old = Map.new<str, i64>()
+    let rows = db.query("SELECT stamp,mtime FROM scanned")?
+    for row in rows.rows {
+        let .Some(stamp) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+        let .Int(ns) = row.vals[1] else { fail bsqlite.Error.Corrupt }
+        old.insert(move stamp, ns)
+    }
+    old
+}
+
+priv fn remove_stamp(mut db: bsqlite.Database, stamp: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = [bsqlite.OwnedVal.text(stamp)]
+    let found = db.query_params("SELECT rowid FROM scanned WHERE stamp=?", key)?
+    if found.is_empty() { return }
+    let _ = db.exec_params("DELETE FROM pages WHERE rowid=?", [found.rows[0].vals[0].clone()])?
+    let _ = db.exec_params("DELETE FROM scanned WHERE stamp=?", key)?
+}
+
+// Keep the same rowid across the metadata and full-text tables. Bound values
+// let us index large pages without building SQL strings from captured data.
+priv fn write_changes(target: str, existing: bool, archive: str, changes: Map<str, i64>, removed: Map<str, i64>)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(target)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(id UNINDEXED,body,tokenize='trigram'); CREATE TABLE IF NOT EXISTS scanned(stamp TEXT PRIMARY KEY,mtime INTEGER); BEGIN")?
+    for stamp in removed.keys_view() { remove_stamp(mut db, stamp)? }
+    let pending = Map.new<str, i64>()
+    for stamp in changes.keys_view() {
+        let .Some(ns) = changes.lookup(stamp) else { fail bsqlite.Error.Corrupt }
+        if existing { remove_stamp(mut db, stamp)? }
+        let _ = db.exec_params("INSERT INTO scanned(stamp,mtime) VALUES(?,?)", [bsqlite.OwnedVal.text(stamp), .Int(ns)])?
+        pending.insert(stamp.clone(), db.last_insert_rowid())
+    }
+    // Only the staged generation sees intermediate commits. Group the FTS
+    // writes so bsqlite can batch postings and bound the dirty-page cache.
+    let _ = db.exec("COMMIT; BEGIN")?
+    let names = named_entities()
+    let bytes: u64 = 0
+    for stamp in pending.keys_view() {
+        let .Some(rowid) = pending.lookup(stamp) else { fail bsqlite.Error.Corrupt }
+        let (id, body) = extract("$archive/$stamp", names)?
+        if id != "" && body != "" {
+            let _ = db.exec_params("INSERT INTO pages(rowid,id,body) VALUES(?,?,?)",
+                [bsqlite.OwnedVal.Int(rowid), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(body)])?
+            bytes += body.len()
+            if bytes >= 4194304 {
+                let _ = db.exec("COMMIT; BEGIN")?
+                bytes = 0
+            }
+        }
+    }
+    let _ = db.exec("COMMIT")?
+}
+priv fn refresh_locked(archive: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let index = "$dir/text.sqlite3";
+    let existing = std.sys.Fs.exists(index)?;
+    if existing && !(std.sys.Fs.stat(index)?.kind is .File) { fail std.sys.io(.Invalid, index); }
+    let old = if existing { previous(index)? } else { Map.new<str, i64>() };
+    let changes = Map.new<str, i64>();
+    for entry in std.sys.Fs.list(archive)? {
+        if !(entry.kind is .Dir) { continue; }
+        let stamp = entry.name;
+        let path = "$archive/$stamp/index.json";
+        if !std.sys.Fs.exists(path)? { continue; }
+        let st = std.sys.Fs.stat(path)?;
+        if !(st.kind is .File) { continue; }
+        let ns = st.modified.ns;
+        if old.remove(stamp) != .Some(ns) { changes.insert(stamp.clone(), ns); }
+    }
+    let updated = changes.len();
+    let removed = old.len();
+    if existing && updated + removed == 0 {
+        std.sys.Stdio.write_out("Full-text index is up to date.\n")?;
+        return;
+    }
+    let tmp = std.r#test.TempDir.new_in(dir, "cautio")?;
+    defer std.r#test.TempDir.close_quiet(move tmp);
+    let stage = std.r#test.TempDir.path(tmp);
+    let target = "$stage/text.sqlite3";
+    if existing { let _ = std.sys.Fs.copy_file(index, target)?; }
+    write_changes(target, existing, archive, changes, old)?;
+    let fd = std.sys.Fs.open(target, .ReadWriteNoFollow)?;
+    defer std.sys.Fs.close_quiet(move fd);
+    std.sys.set_file_mode(fd, 384u32)?;
+    std.sys.Fs.rename(target, index)?;
+    std.sys.Stdio.write_out("Full-text index published. Updated $updated, removed $removed.\n")?;
+}
+
+priv fn refresh_in(root_in: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let root = std.sys.Fs.resolve(root_in)?;
+    let archive = std.sys.Fs.resolve("$root/data/archive")?;
+    if !(std.sys.Fs.stat(archive)?.kind is .Dir) { fail std.sys.io(.NotDir, archive); }
+    let dir = "$root/automation/search";
+    std.sys.Fs.make_dir_all("$root/automation")?;
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448u32)?; }
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail std.sys.io(.NotDir, dir); }
+    std.sys.Fs.with_lock("$dir/build.lock", .ExclusiveNonBlocking, || {
+        refresh_locked(archive, dir)?
+    })?;
+}
+
+priv fn refresh() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    refresh_in(archive_root())?;
+}

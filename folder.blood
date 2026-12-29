@@ -1,0 +1,677 @@
+namespace cautio
+
+priv const FOLDER_MAX_FILES: u64 = 20000u64
+priv const FOLDER_MAX_DEPTH: u64 = 16u64
+
+priv enum SourceMode {
+    ArchiveBox { root: str },
+    Folder { root: str },
+}
+
+priv struct FolderFileEntry {
+    mtime: i64,
+    size: i64,
+    kind: str,
+}
+
+priv struct FolderRefreshStats {
+    total: u64,
+    updated: u64,
+    removed: u64,
+}
+
+priv fn folder_hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.text.Builder.new()
+    let shift: u64 = 60u64
+    loop {
+        let nib = (v >> shift) & 15u64
+        out.push_str(digits[nib..(nib + 1u64)])
+        if shift == 0u64 { break }
+        shift -= 4u64
+    }
+    std.text.Builder.finish(move out)
+}
+
+@overflow(wrap)
+priv fn folder_fnv64(seed: u64, s: str) -> u64 {
+    let h: u64 = seed
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+        i += 1u64
+    }
+    h
+}
+
+priv fn folder_id_for(relpath: str) -> str {
+    let h1 = folder_fnv64(14695981039346656037u64, relpath)
+    let h2 = folder_fnv64(1099511628211u64 ^ 0x9e3779b97f4a7c15u64, "$relpath\0cautio")
+    let a = folder_hex_u64(h1)
+    let b = folder_hex_u64(h2)
+    "$a$b"
+}
+
+priv fn folder_hash16(root: str) -> str {
+    folder_hex_u64(folder_fnv64(14695981039346656037u64, root))
+}
+
+priv fn folder_basename(path: str) -> str {
+    let trimmed = path
+    while trimmed.len() > 1u64 && trimmed.byte(trimmed.len() - 1u64) == '/' {
+        trimmed = trimmed[0u64..(trimmed.len() - 1u64)]
+    }
+    let last_slash: u64 = 0u64
+    let found = false
+    let i: u64 = 0u64
+    while i < trimmed.len() {
+        if trimmed.byte(i) == '/' {
+            last_slash = i
+            found = true
+        }
+        i += 1u64
+    }
+    if !found { return trimmed.clone() }
+    if last_slash + 1u64 >= trimmed.len() { return trimmed.clone() }
+    trimmed[(last_slash + 1u64)..trimmed.len()].clone()
+}
+
+priv fn folder_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.exists(path)? && (std.sys.Fs.stat(path)?.kind is .Dir)
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn folder_cache_base() -> str needs { std.sys.Env } {
+    let custom = std.sys.Env.var("CAUTIO_CACHE_DIR").unwrap_or("")
+    if custom != "" {
+        custom
+    } else {
+        let xdg = std.sys.Env.var("XDG_CACHE_HOME").unwrap_or("")
+        if xdg != "" {
+            "$xdg/cautio"
+        } else {
+            let home = std.sys.Env.var("HOME").unwrap_or("")
+            if home != "" { "$home/.cache/cautio" } else { "/tmp/cautio-cache" }
+        }
+    }
+}
+
+priv fn folder_cache_dir(root: str) -> str needs { std.sys.Env } {
+    let base = folder_cache_base()
+    let h = folder_hash16(root)
+    "$base/$h"
+}
+
+priv fn folder_index_path(root: str) -> str needs { std.sys.Env } {
+    let dir = folder_cache_dir(root)
+    "$dir/text.sqlite3"
+}
+
+priv fn resolve_source(explicit_dir: str) -> SourceMode needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if explicit_dir != "" {
+        let resolved = std.sys.Fs.resolve(explicit_dir)?
+        if !(std.sys.Fs.stat(resolved)?.kind is .Dir) {
+            fail std.sys.io(.NotDir, resolved)
+        }
+        if has_library(resolved)? {
+            return SourceMode.ArchiveBox { root: resolved }
+        }
+        return SourceMode.Folder { root: resolved }
+    }
+
+    let cautio_dir = std.sys.Env.var("CAUTIO_DIR").unwrap_or("")
+    if cautio_dir != "" {
+        if has_library(cautio_dir)? {
+            return SourceMode.ArchiveBox { root: cautio_dir }
+        }
+        if folder_is_dir(cautio_dir) {
+            let resolved = std.sys.Fs.resolve(cautio_dir)?
+            return SourceMode.Folder { root: resolved }
+        }
+        return SourceMode.ArchiveBox { root: cautio_dir }
+    }
+
+    let ab_dir = std.sys.Env.var("ARCHIVEBOX_DIR").unwrap_or("")
+    if ab_dir != "" {
+        if has_library(ab_dir)? {
+            return SourceMode.ArchiveBox { root: ab_dir }
+        }
+        if folder_is_dir(ab_dir) {
+            let resolved = std.sys.Fs.resolve(ab_dir)?
+            return SourceMode.Folder { root: resolved }
+        }
+        return SourceMode.ArchiveBox { root: ab_dir }
+    }
+
+    let home = std.sys.Env.var("HOME").unwrap_or("")
+    if home != "" && has_library("$home/archivebox")? {
+        return SourceMode.ArchiveBox { root: "$home/archivebox" }
+    }
+
+    // No ArchiveBox found: automatically work on a real local folder.
+    // Avoid crawling all of $HOME (and triggering macOS TCC dialogs on ~/Library);
+    // default to ~/Downloads when launched from $HOME or /.
+    let cwd = std.sys.Fs.resolve(".")?
+    let home_res = if home != "" && folder_is_dir(home) {
+        (try std.sys.Fs.resolve(home)).ok().unwrap_or(home.clone())
+    } else {
+        home
+    }
+    if (cwd == home_res || cwd == "/") && home_res != "" && folder_is_dir("$home_res/Downloads") {
+        let dl = std.sys.Fs.resolve("$home_res/Downloads")?
+        return SourceMode.Folder { root: dl }
+    }
+    SourceMode.Folder { root: cwd }
+}
+
+priv fn folder_doc_kind(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".html") || low.ends_with(".htm") || low.ends_with(".xhtml") { return "html" }
+    if low.ends_with(".pdf") { return "pdf" }
+    if low.ends_with(".md") || low.ends_with(".markdown") { return "md" }
+    if low.ends_with(".txt") || low.ends_with(".rst") || low.ends_with(".org") || low.ends_with(".tex") { return "txt" }
+    ""
+}
+
+priv fn folder_skip_dir(name: str) -> bool {
+    if name == "" || name.byte(0u64) == '.' { return true }
+    name == "node_modules"
+        || name == "target"
+        || name == "__pycache__"
+        || name == "venv"
+        || name == "Library"
+        || name == "Applications"
+        || name == "Photos Library.photoslibrary"
+}
+
+priv fn folder_scan(root: str) -> Map<str, FolderFileEntry> needs { std.sys.Fs } {
+    let out = Map.new<str, FolderFileEntry>()
+    let stack_rel = Vec.new<str>()
+    let stack_depth = Vec.new<u64>()
+    stack_rel.push("")
+    stack_depth.push(0u64)
+    let prefix_root = if root == "/" { "/" } else { "$root/" }
+
+    while !stack_rel.is_empty() && out.len() < FOLDER_MAX_FILES {
+        let .Ok(rel_dir) = (try stack_rel.pop()) else { break }
+        let .Ok(depth) = (try stack_depth.pop()) else { break }
+        let abs_dir = if rel_dir == "" { root.clone() } else { "$root/$rel_dir" }
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+            Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(abs_dir)?)
+        } catch {
+            _ => Option<Vec<std.sys.DirEntry>>.None,
+        }
+        let .Some(entries) = entries_opt else { continue }
+        for entry in entries {
+            if out.len() >= FOLDER_MAX_FILES { break }
+            if entry.name == "" || entry.name.byte(0u64) == '.' { continue }
+            let child_rel = if rel_dir == "" { entry.name.clone() } else { "$rel_dir/${entry.name}" }
+            let child_abs = "$root/$child_rel"
+            if entry.kind is .Dir {
+                if depth < FOLDER_MAX_DEPTH && !folder_skip_dir(entry.name) {
+                    stack_rel.push(child_rel)
+                    stack_depth.push(depth + 1u64)
+                }
+            } else if entry.kind is .File {
+                let kind = folder_doc_kind(entry.name)
+                if kind == "" { continue }
+                let meta_opt: Option<(i64, i64)> = try {
+                    let resolved = std.sys.Fs.resolve(child_abs)?
+                    if !resolved.starts_with(prefix_root) { fail std.sys.io(.Invalid, child_abs) }
+                    let st = std.sys.Fs.stat(resolved)?
+                    if !(st.kind is .File) { fail std.sys.io(.Invalid, child_abs) }
+                    Option<(i64, i64)>.Some((st.modified.ns, st.len.to_i64()))
+                } catch {
+                    _ => Option<(i64, i64)>.None,
+                }
+                if meta_opt is .Some((mtime, size)) {
+                    out.insert(child_rel, FolderFileEntry { mtime, size, kind })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn folder_trim_title(s: str) -> str {
+    let clean = clean_field(normalize(s))
+    if clean.len() <= 180u64 { return clean }
+    let cut = 180u64
+    while cut > 0u64 && !clean.is_char_boundary(cut) {
+        cut -= 1u64
+    }
+    clean[0u64..cut].clone()
+}
+
+priv fn extract_html_title(input: str, names: Map<str, str>) -> str {
+    let scan_lim = std.num.min<u64>(input.len(), 65536u64)
+    while scan_lim > 0u64 && !input.is_char_boundary(scan_lim) {
+        scan_lim -= 1u64
+    }
+    let head = input[0u64..scan_lim].clone()
+    let low = std.text.ascii_lower_str(head)
+    if low.len() != head.len() { return "" }
+    let open_pos: u64 = match (try low.find("<title")) {
+        .Ok(p) => p,
+        .Err { .. } => return "",
+    }
+    let after_tag = open_pos + 6u64
+    if after_tag >= head.len() { return "" }
+    let next_b = low.byte(after_tag)
+    if next_b != '>' && next_b != ' ' && next_b != '\t' && next_b != '\n' && next_b != '\r' && next_b != '/' {
+        return ""
+    }
+    let gt_rel: u64 = match (try low[after_tag..low.len()].find(">")) {
+        .Ok(p) => p,
+        .Err { .. } => return "",
+    }
+    let body_start = after_tag + gt_rel + 1u64
+    if body_start >= head.len() { return "" }
+    let close_rel: u64 = match (try low[body_start..low.len()].find("</title")) {
+        .Ok(p) => p,
+        .Err { .. } => return "",
+    }
+    let body_end = body_start + close_rel
+    if !head.is_char_boundary(body_start) || !head.is_char_boundary(body_end) { return "" }
+    let raw_title = head[body_start..body_end].clone()
+    folder_trim_title(html_text(raw_title, names))
+}
+
+priv fn extract_md_title(input: str) -> str {
+    let scan_lim = std.num.min<u64>(input.len(), 4096u64)
+    while scan_lim > 0u64 && !input.is_char_boundary(scan_lim) {
+        scan_lim -= 1u64
+    }
+    let head = input[0u64..scan_lim].clone()
+    let lines = std.text.split(head, "\n")
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("# ") {
+            let title = folder_trim_title(t[2u64..t.len()])
+            if title != "" { return title }
+        }
+    }
+    ""
+}
+
+priv fn folder_extract_doc(full_path: str, relpath: str, kind: str, names: Map<str, str>) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let fallback_title = clean_field(folder_basename(relpath))
+    if kind == "pdf" {
+        let hdr_opt: Option<Vec<u8>> = try { Option<Vec<u8>>.Some(prefix(full_path, 5u64)?) } catch { _ => Option<Vec<u8>>.None }
+        if hdr_opt is .Some(hdr) && is_pdf(hdr) {
+            let cmd = std.sys.command("pdftotext")
+            cmd.args = ["-q", full_path.clone(), "-"]
+            cmd.timeout_ns = 30000000000u64
+            if (try std.sys.Process.run_status(cmd)).ok() is .Some(result) {
+                if result.status is .Code { code: 0 } {
+                    return (fallback_title, normalize(result.stdout))
+                }
+            }
+        }
+        return (fallback_title, "")
+    }
+    let limit: u64 = if kind == "html" { 16777216u64 } else { 8388608u64 }
+    let data_opt: Option<Vec<u8>> = try { Option<Vec<u8>>.Some(prefix(full_path, limit)?) } catch { _ => Option<Vec<u8>>.None }
+    let .Some(data) = data_opt else { return (fallback_title, "") }
+    if is_pdf(data) || data.slice(0u64, std.num.min<u64>(data.len(), 1024u64)).contains(0u8) {
+        return (fallback_title, "")
+    }
+    let input = std.text.from_utf8_lossy(data)
+    if kind == "html" {
+        let title = extract_html_title(input, names)
+        let body = normalize(html_text(input, names))
+        return (if title != "" { title } else { fallback_title }, body)
+    }
+    if kind == "md" {
+        let title = extract_md_title(input)
+        let body = normalize(input)
+        return (if title != "" { title } else { fallback_title }, body)
+    }
+    (fallback_title, normalize(input))
+}
+
+priv fn folder_previous(index: str) -> Map<str, i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(index)?
+    defer bsqlite.Database.close(move db)
+    let old = Map.new<str, i64>()
+    let rows = db.query("SELECT relpath,mtime FROM docs")?
+    for row in rows.rows {
+        let .Some(rel) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+        let .Int(ns) = row.vals[1] else { fail bsqlite.Error.Corrupt }
+        old.insert(move rel, ns)
+    }
+    old
+}
+
+priv fn folder_remove_doc(mut db: bsqlite.Database, relpath: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let key = [bsqlite.OwnedVal.text(relpath)]
+    let found = db.query_params("SELECT rowid FROM docs WHERE relpath=?", key)?
+    if found.is_empty() { return }
+    let _ = db.exec_params("DELETE FROM pages WHERE rowid=?", [found.rows[0].vals[0].clone()])?
+    let _ = db.exec_params("DELETE FROM docs WHERE relpath=?", key)?
+}
+
+priv fn folder_write_changes(
+    target: str,
+    existing: bool,
+    root: str,
+    changes: Map<str, FolderFileEntry>,
+    removed: Map<str, i64>,
+) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(target)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(id UNINDEXED,body,tokenize='trigram'); CREATE TABLE IF NOT EXISTS docs(id TEXT PRIMARY KEY,relpath TEXT UNIQUE,mtime INTEGER,title TEXT,kind TEXT,size INTEGER); BEGIN")?
+    for rel in removed.keys_view() {
+        folder_remove_doc(mut db, rel)?
+    }
+    let _ = db.exec("COMMIT; BEGIN")?
+    let names = named_entities()
+    let bytes: u64 = 0u64
+    for rel in changes.keys_view() {
+        let .Some(entry) = changes.lookup(rel) else { fail bsqlite.Error.Corrupt }
+        if existing { folder_remove_doc(mut db, rel)? }
+        let id = folder_id_for(rel)
+        let (title, body) = folder_extract_doc("$root/$rel", rel, entry.kind, names)
+        let _ = db.exec_params(
+            "INSERT INTO docs(id,relpath,mtime,title,kind,size) VALUES(?,?,?,?,?,?)",
+            [
+                bsqlite.OwnedVal.text(id.clone()),
+                bsqlite.OwnedVal.text(rel.clone()),
+                bsqlite.OwnedVal.Int(entry.mtime),
+                bsqlite.OwnedVal.text(title),
+                bsqlite.OwnedVal.text(entry.kind.clone()),
+                bsqlite.OwnedVal.Int(entry.size),
+            ],
+        )?
+        let rowid = db.last_insert_rowid()
+        if body != "" {
+            let _ = db.exec_params(
+                "INSERT INTO pages(rowid,id,body) VALUES(?,?,?)",
+                [bsqlite.OwnedVal.Int(rowid), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(body.clone())],
+            )?
+            bytes += body.len()
+            if bytes >= 4194304u64 {
+                let _ = db.exec("COMMIT; BEGIN")?
+                bytes = 0u64
+            }
+        }
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+priv fn folder_refresh_locked(root: str, dir: str, notify_stderr: bool) -> FolderRefreshStats needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let index = "$dir/text.sqlite3"
+    let existing = std.sys.Fs.exists(index)?
+    if existing && !(std.sys.Fs.stat(index)?.kind is .File) { fail std.sys.io(.Invalid, index) }
+    let old = if existing {
+        try { folder_previous(index)? } catch { _ => Map.new<str, i64>() }
+    } else {
+        Map.new<str, i64>()
+    }
+    let scanned = folder_scan(root)
+    let total = scanned.len()
+    let changes = Map.new<str, FolderFileEntry>()
+    for rel in scanned.keys_view() {
+        let .Some(entry) = scanned.lookup(rel) else { continue }
+        if old.remove(rel) != .Some(entry.mtime) {
+            changes.insert(rel.clone(), FolderFileEntry { mtime: entry.mtime, size: entry.size, kind: entry.kind.clone() })
+        }
+    }
+    let updated = changes.len()
+    let removed = old.len()
+    if existing && updated + removed == 0u64 {
+        return FolderRefreshStats { total, updated: 0u64, removed: 0u64 }
+    }
+    if notify_stderr {
+        if !existing {
+            std.sys.Stdio.eprintln("cautio: indexing $total file(s) in $root...")
+        } else {
+            std.sys.Stdio.eprintln("cautio: updating index for $root (+$updated/-$removed)...")
+        }
+    }
+    let tmp = std.r#test.TempDir.new_in(dir, "cautio")?
+    defer std.r#test.TempDir.close_quiet(move tmp)
+    let stage = std.r#test.TempDir.path(tmp)
+    let target = "$stage/text.sqlite3"
+    let use_existing = existing && (try { let _ = folder_previous(index)?; true } catch { _ => false })
+    if use_existing { let _ = std.sys.Fs.copy_file(index, target)? }
+    folder_write_changes(target, use_existing, root, changes, old)?
+    let fd = std.sys.Fs.open(target, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, 384u32)?
+    std.sys.Fs.rename(target, index)?
+    FolderRefreshStats { total, updated, removed }
+}
+
+priv fn folder_refresh(root: str, notify_stderr: bool) -> FolderRefreshStats needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let resolved = std.sys.Fs.resolve(root)?
+    if !(std.sys.Fs.stat(resolved)?.kind is .Dir) { fail std.sys.io(.NotDir, resolved) }
+    let base = folder_cache_base()
+    std.sys.Fs.make_dir_all(base)?
+    let dir = folder_cache_dir(resolved)
+    if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448u32)? }
+    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail std.sys.io(.NotDir, dir) }
+    std.sys.Fs.with_lock("$dir/build.lock", .ExclusiveNonBlocking, || {
+        folder_refresh_locked(resolved, dir, notify_stderr)?
+    })?
+}
+
+priv fn folder_ensure_ready(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let index = folder_index_path(root)
+    let _ = try {
+        let _ = folder_refresh(root, true)?
+        true
+    } catch {
+        e => {
+            if std.sys.Fs.exists(index)? { true } else { fail e }
+        }
+    }
+}
+
+priv fn folder_search_at(index: str, query: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if !std.sys.Fs.exists(index)? { return "" }
+    let db = bsqlite.Database.open(index)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let ids = Set.new<str>()
+    if std.text.char_count(query.trim()) >= 3u64 {
+        let escaped = query.replace("\"", "\"\"")
+        let hits = db.query_params("SELECT id FROM pages WHERE body MATCH ?", [bsqlite.OwnedVal.text("\"$escaped\"")])?
+        for row in hits.rows {
+            let .Some(id) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+            let _ = ids.insert(move id)
+        }
+    }
+    let q = if query.trim() == "" { "" } else { std.text.ascii_lower_str(query) }
+    let rows = db.query("SELECT id,relpath,mtime,title,kind FROM docs ORDER BY mtime DESC")?
+    let out = std.text.Builder.new()
+    for row in rows.rows {
+        let .Some(id) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+        let .Some(rel) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
+        let .Int(mtime) = row.vals[2] else { fail bsqlite.Error.Corrupt }
+        let title = row.vals[3].as_str().unwrap_or("")
+        let kind = row.vals[4].as_str().unwrap_or("")
+        if q != "" && !ids.contains(id)
+            && !std.text.ascii_lower_str(title).contains(q)
+            && !std.text.ascii_lower_str(rel).contains(q)
+            && !std.text.ascii_lower_str(kind).contains(q) {
+            continue
+        }
+        out.push_str(clean_field(id))
+        out.push_str("\t")
+        out.push_str("$mtime")
+        out.push_str("\t")
+        out.push_str(if title == "" { clean_field(rel) } else { clean_field(title) })
+        out.push_str("\t")
+        out.push_str(clean_field(rel))
+        out.push_str("\n")
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn folder_search_once(root: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    folder_search_at(folder_index_path(root), query)?
+}
+
+priv fn folder_search(root: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    let pause: u64 = 4000000u64
+    loop {
+        try { return folder_search_once(root, query)? } catch {
+            bsqlite.Error.Busy => { retry_read(pause)?; pause = pause * 2u64 },
+            e => fail e,
+        }
+    }
+}
+
+priv fn folder_human_size(bytes: i64) -> str {
+    if bytes < 1024i64 { return "$bytes B" }
+    let kb = bytes / 1024i64
+    if kb < 1024i64 { return "$kb KiB" }
+    let mb10 = (bytes * 10i64) / 1048576i64
+    let whole = mb10 / 10i64
+    let frac = mb10 % 10i64
+    "$whole.$frac MiB"
+}
+
+priv fn folder_preview_at(root: str, index: str, id: str, query: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if id.len() != 32u64 { return "No document selected\n" }
+    if !std.sys.Fs.exists(index)? { return "No folder index found\n" }
+    let db = bsqlite.Database.open(index)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let meta = db.query_params("SELECT rowid,relpath,title,kind,size FROM docs WHERE id=?", [bsqlite.OwnedVal.text(id)])?
+    if meta.is_empty() { return "Document no longer exists in index\n" }
+    let vals = meta.rows[0].vals
+    let rowid = vals[0].clone()
+    let rel = clean_field(vals[1].as_str().unwrap_or(""))
+    let raw_title = clean_field(vals[2].as_str().unwrap_or(""))
+    let title = if raw_title == "" { rel.clone() } else { raw_title }
+    let kind = clean_field(vals[3].as_str().unwrap_or(""))
+    let size = vals[4].as_i64().unwrap_or(0i64)
+    let size_s = folder_human_size(size)
+    let abs_path = clean_field("$root/$rel")
+    let body_rows = db.query_params(
+        "SELECT substr(body,max(1,instr(lower(body),lower(?))-400),3200) FROM pages WHERE rowid=?",
+        [bsqlite.OwnedVal.text(query), rowid],
+    )?
+    let body = if body_rows.is_empty() {
+        if kind == "pdf" { "(No extracted PDF text. Install pdftotext from Poppler to search PDF bodies.)" }
+        else { "(No indexed body text)" }
+    } else {
+        let ex = clean_field(body_rows.rows[0].vals[0].as_str().unwrap_or(""))
+        if ex == "" { "(No indexed body text)" } else { ex }
+    }
+    "$title\nLocal file: $abs_path\nPath: $rel\nType: $kind ($size_s)\n\nIndexed text excerpt:\n$body\n"
+}
+
+priv fn folder_preview_once(root: str, id: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    folder_preview_at(root, folder_index_path(root), id, query)?
+}
+
+priv fn folder_preview_text(root: str, id: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    let pause: u64 = 4000000u64
+    loop {
+        try { return folder_preview_once(root, id, query)? } catch {
+            bsqlite.Error.Busy => { retry_read(pause)?; pause = pause * 2u64 },
+            e => fail e,
+        }
+    }
+}
+
+priv fn folder_is_uri_unreserved(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '.' || b == '_' || b == '~' || b == '/' || b == ':'
+}
+
+priv fn folder_file_url(abs_path: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.text.Builder.new()
+    out.push_str("file://")
+    if abs_path == "" || abs_path.byte(0u64) != '/' {
+        out.push_str("/")
+    }
+    let i: u64 = 0u64
+    while i < abs_path.len() {
+        let b = abs_path.byte(i)
+        if folder_is_uri_unreserved(b) {
+            out.push_str(abs_path[i..(i + 1u64)])
+        } else {
+            let hi = (b >> 4u8).to_u64()
+            let lo = (b & 15u8).to_u64()
+            out.push_str("%")
+            out.push_str(hex[hi..(hi + 1u64)])
+            out.push_str(hex[lo..(lo + 1u64)])
+        }
+        i += 1u64
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn folder_locate_url(root: str, id: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    let index = folder_index_path(root)
+    if !std.sys.Fs.exists(index)? { return "" }
+    let db = bsqlite.Database.open(index)?
+    defer bsqlite.Database.close(move db)
+    let meta = db.query_params("SELECT relpath FROM docs WHERE id=?", [bsqlite.OwnedVal.text(id)])?
+    if meta.is_empty() { return "" }
+    let .Some(rel) = meta.rows[0].vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+    let candidate = "$root/$rel"
+    let resolved = std.sys.Fs.resolve(candidate)?
+    let prefix_root = if root == "/" { "/" } else { "$root/" }
+    if !resolved.starts_with(prefix_root) { fail bsqlite.Error.Corrupt }
+    folder_file_url(resolved)
+}
+
+test "cautio: folder title extraction, file url encoding, and incremental folder index" {
+    assert folder_file_url("/Users/me/My Papers/a #1 (draft).pdf") == "file:///Users/me/My%20Papers/a%20%231%20%28draft%29.pdf"
+    let names = named_entities()
+    assert extract_html_title("<html><head><TITLE>Report &amp; Data</TITLE></head><body>x</body></html>", names) == "Report & Data"
+    assert extract_md_title("\n# Storage Notes\n\nBody text") == "Storage Notes"
+    assert folder_id_for("sub/doc.pdf").len() == 32u64
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-folder")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let base = std.r#test.TempDir.path(tmp)
+        let docs = "$base/docs"
+        let cache = "$base/cache"
+        std.sys.Fs.make_dir_all("$docs/sub")?
+        std.sys.Fs.make_dir_all("$docs/.hidden")?
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.write_atomic("$docs/page.html", "<html><head><title>Saved Article</title></head><body><script>noise</script><p>Regional storage usage.</p></body></html>")?
+        std.sys.Fs.write_atomic("$docs/sub/notes with space.md", "# Constellation Notes\n\nAlidade sighting rule.\n")?
+        std.sys.Fs.write_atomic("$docs/.hidden/secret.txt", "should not be indexed")?
+
+        let resolved_docs = std.sys.Fs.resolve(docs)?
+        let idx = "$cache/text.sqlite3"
+        let st1 = folder_refresh_locked(resolved_docs, cache, false)?
+        assert st1.total == 2u64 && st1.updated == 2u64 && st1.removed == 0u64
+
+        // Verify FTS5 trigram body search, script/hidden exclusion, and preview excerpt.
+        let hit_html = folder_search_at(idx, "regional")?
+        assert hit_html.contains("Saved Article") && !hit_html.contains("Constellation")
+        let hit_md = folder_search_at(idx, "alidade")?
+        assert hit_md.contains("Constellation Notes")
+        assert folder_search_at(idx, "noise")? == ""
+        assert folder_search_at(idx, "secret")? == ""
+
+        let page_id = folder_id_for("page.html")
+        let prev = folder_preview_at(resolved_docs, idx, page_id, "storage")?
+        assert prev.contains("Saved Article") && prev.contains("Regional storage usage.")
+
+        // Re-running with no file changes is a fast no-op.
+        let st2 = folder_refresh_locked(resolved_docs, cache, false)?
+        assert st2.total == 2u64 && st2.updated == 0u64 && st2.removed == 0u64
+
+        // Remove one file and confirm incremental cleanup.
+        std.sys.Fs.remove("$docs/page.html")?
+        let st3 = folder_refresh_locked(resolved_docs, cache, false)?
+        assert st3.total == 1u64 && st3.updated == 0u64 && st3.removed == 1u64
+        assert folder_search_at(idx, "regional")? == ""
+    }
+}
