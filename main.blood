@@ -326,10 +326,14 @@ priv fn strip_regex_flags(args: [str]) -> (bool, Vec<str>) {
 
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
     let raw_args = std.os.args()
+    if !raw_args.is_empty() && raw_args[0] == "check" {
+        check_command(raw_args.view_of())?
+        return
+    }
     let (regex_mode, args) = strip_regex_flags(raw_args.view_of())
     let cmd = if args.len() > 0 { args[0] } else { "" }
     if cmd == "--help" || cmd == "-h" {
-        std.sys.Stdio.write_out("cautio [-r] [DIR] [QUERY]            Search ArchiveBox or any local folder of HTML/PDF/Markdown/text\ncautio history [-r] [QUERY]          Browse optional local visit history\ncautio recovery [-r] [QUERY]         Browse optional local recovery records\ncautio search [-r] QUERY [DIR]       Search ArchiveBox or a local folder\ncautio search-history [-r] QUERY     Search only local history\ncautio search-recovery [-r] QUERY    Search only recovery records\ncautio preview [-r] ID [QUERY]       Show a matching excerpt\ncautio stats                         Frequent queries over the past 30 days\ncautio stats clear                   Clear the local query counts\ncautio index [DIR] | init            Build or refresh the full-text index\nRegex: pass -r / --regex, wrap a query in /pattern/ (or /pattern/i), or press Ctrl+R in the picker\nCAUTIO_DIR / ARCHIVEBOX_DIR selects the target library; CAUTIO_LOG_QUERIES=0 disables query counting\n")?
+        std.sys.Stdio.write_out("cautio [-r] [DIR] [QUERY]            Search ArchiveBox or any local folder of HTML/PDF/Markdown/text\ncautio history [-r] [QUERY]          Browse optional local visit history\ncautio recovery [-r] [QUERY]         Browse optional local recovery records\ncautio search [-r] QUERY [DIR]       Search ArchiveBox or a local folder\ncautio search-history [-r] QUERY     Search only local history\ncautio search-recovery [-r] QUERY    Search only recovery records\ncautio preview [-r] ID [QUERY]       Show a matching excerpt\ncautio stats                         Frequent queries over the past 30 days\ncautio stats clear                   Clear the local query counts\ncautio index [DIR] | init            Build or refresh the full-text index\ncautio check [DIR]                   Check index structure and source references\ncautio check --print-manifest [DIR]  Print a trusted baseline for storage elsewhere\ncautio check --verify-data FILE [DIR]  Compare index and source bytes with that baseline\nRegex: pass -r / --regex, wrap a query in /pattern/ (or /pattern/i), or press Ctrl+R in the picker\nCAUTIO_DIR / ARCHIVEBOX_DIR selects the target library; CAUTIO_LOG_QUERIES=0 disables query counting\n")?
     } else if cmd == "stats" {
         if args.len() == 1 { show_stats(false)? }
         else if args.len() == 2 && args[1] == "clear" { show_stats(true)? }

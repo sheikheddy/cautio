@@ -11,7 +11,7 @@ No ArchiveBox required: run `./cautio ~/Downloads` (or bare `./cautio` when `~/a
 Use Blood v0.0.22. The interactive picker is built directly in Blood (`terminal` + `ui.tokens`) with no external picker dependency (no `fzf` required). Install `pdftotext` from Poppler to include PDFs when building the index. Search and indexing use the local `bsqlite` library directly.
 
     blood check
-    blood test main.blood extract.blood index.blood folder.blood regex_search.blood search_tests.blood stats.blood picker.blood pkg/bsqlite/fts5/
+    blood test main.blood check.blood extract.blood index.blood folder.blood regex_search.blood search_tests.blood stats.blood picker.blood pkg/bsqlite/fts5/
     blood build cautio.main --release --opt=3 --lto=full -o cautio
     ./cautio --help
     ./cautio ~/Downloads            # zero-setup folder mode (auto-indexes HTML/PDF/MD/TXT)
@@ -39,6 +39,18 @@ The text extractor tries the canonical PDF first, then text exports, HTML, the w
 The HTML scanner skips comments, scripts, styles, and incomplete tags. It keeps template text, including paper lists displayed on demand. It preserves literal markup in text fields and frame fallback content, decoding character references in `textarea` and `title` while keeping them literal in raw text such as `iframe`. It replaces invalid literal control characters, ignores stray closing anchor tags, and moves loose text between cells before the containing table. These rules target static text search. The scanner does not build a complete HTML tree, run scripts, or simulate visibility in a browser.
 
 Treat the index as private browsing data. Keep captures, index files, logs, the compiler store, and local binaries out of any public repository.
+
+## Verify an existing index
+
+    ./cautio check ~/Papers
+    ./cautio check --print-manifest ~/Papers > ~/papers.sha256
+    ./cautio check --verify-data ~/papers.sha256 ~/Papers
+
+`check` is read-only and checks one root, like `index`. It runs bsqlite's `PRAGMA integrity_check` on the search database, compares the source inventory and timestamps, and checks each indexed page against its document or snapshot ID. Empty extractions can have no page. A missing index or failed check exits with an error. Checking never refreshes the cache.
+
+Print a baseline once from a known-good, idle collection. Keep the manifest private and protected outside the collection. It records SHA-256 hashes of the exact published search database and each source file, with JSON-quoted relative paths. Folder mode uses the normal document scan limits. ArchiveBox mode covers regular files under each scanned snapshot, including nested assets, and rejects links and special files there. Pass the recovery or history directory separately to check it.
+
+`--verify-data` compares the current manifest byte for byte with the saved one. A rebuild can change the database hash. Keep the collection idle during verification. The manifest is unsigned and excludes the separate ArchiveBox metadata database. It detects changes against your baseline and cannot establish that the original extraction was correct.
 
 ## Local bsqlite changes
 

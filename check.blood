@@ -1,0 +1,240 @@
+namespace cautio
+
+// A check never enters the refresh path. Only paths discovered on disk can be
+// opened as source files. Neither database rows nor manifest lines supply paths.
+priv struct CheckPlan {
+    ids: Map<i64, str>,
+    files: Vec<str>,
+}
+
+priv fn check_error(message: str) -> std.sys.IoError {
+    std.sys.io(.Invalid, "cautio check: ${clean_field(message)}")
+}
+
+priv fn check_folder(root: str, mut db: bsqlite.Database, deep: bool) -> CheckPlan
+    needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let docs = folder_scan(root)
+    let ids = Map.new<i64, str>()
+    let files = Vec.new<str>()
+    for row in db.query("SELECT rowid,id,relpath,mtime,size,kind FROM docs")?.rows {
+        let .Int(rid) = row.vals[0] else { fail bsqlite.Error.Corrupt }
+        let .Some(rel) = row.vals[2].as_str() else { fail bsqlite.Error.Corrupt }
+        let .Some(doc) = docs.remove(rel) else { fail check_error("missing document $rel") }
+        let id = folder_id(rel)
+        if row.vals[1].as_str() != .Some(id.clone()) || row.vals[3].as_i64() != .Some(doc.mtime) ||
+           row.vals[4].as_i64() != .Some(doc.size) || row.vals[5].as_str() != .Some(doc.kind) {
+            fail check_error("stale document $rel")
+        }
+        ids.insert(rid, id)
+        if deep { files.push(rel) }
+    }
+    if docs.len() != 0 { fail check_error("unindexed document ${docs.keys_view()[0]}") }
+    CheckPlan { ids, files }
+}
+
+priv fn capture_files(root: str, stamp: str, mut files: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = [stamp.clone()]
+    while !dirs.is_empty() {
+        let .Ok(dir) = (try dirs.pop()) else { break }
+        for entry in std.sys.Fs.list("$root/$dir")? {
+            let rel = "$dir/${entry.name}"
+            match entry.kind {
+                .File => files.push(rel),
+                .Dir => dirs.push(rel),
+                _ => fail check_error("refusing link or special file $rel"),
+            }
+        }
+    }
+}
+
+priv fn check_archive(root: str, mut db: bsqlite.Database, deep: bool) -> CheckPlan
+    needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let meta = bsqlite.Database.open("$root/data/index.sqlite3")?
+    defer bsqlite.Database.close(move meta)
+    let snapshots = Map.new<str, str>()
+    for row in meta.query("SELECT timestamp,id FROM core_snapshot")?.rows {
+        let .Some(stamp) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
+        let .Some(id) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
+        if snapshots.contains(stamp) || id == "" { fail check_error("invalid snapshot $stamp") }
+        snapshots.insert(stamp, id)
+    }
+    let archive = "$root/data/archive"
+    let scanned = Map.new<str, (i64, i64)>()
+    for row in db.query("SELECT rowid,stamp,mtime FROM scanned")?.rows {
+        let .Int(rid) = row.vals[0] else { fail bsqlite.Error.Corrupt }
+        let .Some(stamp) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
+        let .Int(ns) = row.vals[2] else { fail bsqlite.Error.Corrupt }
+        scanned.insert(stamp, (rid, ns))
+    }
+    let ids = Map.new<i64, str>()
+    let files = Vec.new<str>()
+    for entry in std.sys.Fs.list(archive)? {
+        if !(entry.kind is .Dir) { continue }
+        let stamp = entry.name
+        let path = "$archive/$stamp/index.json"
+        if !std.sys.Fs.exists(path)? { continue }
+        let .Some((rid, ns)) = scanned.remove(stamp) else { fail check_error("unindexed capture $stamp") }
+        let st = std.sys.Fs.stat(path)?
+        if !(st.kind is .File) || st.modified.ns != ns { fail check_error("stale capture $stamp") }
+        let .Some(id) = snapshots.remove(stamp) else { fail check_error("missing snapshot $stamp") }
+        ids.insert(rid, id)
+        if deep { capture_files(archive, stamp, mut files)? }
+    }
+    if scanned.len() != 0 { fail check_error("missing capture ${scanned.keys_view()[0]}") }
+    CheckPlan { ids, files }
+}
+
+priv fn check_index(root: str, index: str, folder: bool, deep: bool) -> CheckPlan
+    needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let db = bsqlite.Database.open(index)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let result = db.query("PRAGMA integrity_check")?
+    if result.len() != 1 || result.rows[0].vals[0].as_str() != .Some("ok") {
+        fail check_error("index integrity check failed")
+    }
+    let plan = if folder { check_folder(root, mut db, deep)? } else { check_archive(root, mut db, deep)? }
+    // Empty extractions legitimately have no pages row. Every existing row
+    // must point back to its own document, including after a rowid is reused.
+    for row in db.query("SELECT rowid,id FROM pages")?.rows {
+        let .Int(rid) = row.vals[0] else { fail bsqlite.Error.Corrupt }
+        let .Some(id) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
+        let expected = if folder { id.clone() } else { id.replace("-", "") }
+        if plan.ids.lookup(rid) != .Some(expected) { fail check_error("wrong or orphaned page $rid") }
+    }
+    plan
+}
+
+priv fn file_sha256(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is .File) { fail check_error("not a file $path") }
+    let hash = std.crypto.Sha256.new()
+    let offset: u64 = 0
+    while offset < st.len {
+        let n = std.num.min<u64>(st.len - offset, 1048576)
+        let block = std.sys.Fs.read_exact_at(fd, offset, n)?
+        hash.update(block.view_of())
+        offset += n
+    }
+    if std.sys.Fs.stat_fd(fd)? != st || std.sys.Fs.stat(path)? != st { fail check_error("changed while reading $path") }
+    std.enc.hex_32(hash.finish())
+}
+
+// Recreate the canonical manifest and compare it byte-for-byte. Quoting keeps
+// tabs and newlines in a file name from changing the record boundaries.
+priv fn check_manifest(base: str, index: str, mut files: Vec<str>, folder: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    files.sort()
+    let mode = if folder { "folder" } else { "archive" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("cautio-v1 sha256 $mode\n${file_sha256(index)?}  index\n")
+    for rel in files {
+        out.push_str(file_sha256("$base/$rel")?)
+        out.push_str("  ")
+        std.json.push_str(mut out, rel)
+        out.push_byte(10)
+    }
+    try { out.to_str()? } catch { _ => fail check_error("invalid manifest encoding") }
+}
+
+priv fn check_command(args: [str]) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    let print = args.len > 1 && args[1] == "--print-manifest"
+    let verify = args.len > 1 && args[1] == "--verify-data"
+    let at: u64 = if verify { 3 } else if print { 2 } else { 1 }
+    if args.len < at || args.len > at + 1 || (args.len > at && args[at].starts_with("-")) {
+        fail check_error("usage: cautio check [--print-manifest | --verify-data FILE] [DIR]")
+    }
+    let source = resolve_source(if args.len > at { args[at] } else { "" })?
+    let (root, folder) = match source {
+        SourceMode.ArchiveBox { root } => (root, false),
+        SourceMode.Folder { root } => (root, true),
+    }
+    let index = if folder { folder_index_path(root) } else { "$root/automation/search/text.sqlite3" }
+    if !std.sys.Fs.exists(index)? { fail check_error("no index for $root") }
+    let st = std.sys.Fs.stat(index)?
+    let plan = check_index(root, index, folder, print || verify)?
+    let count = plan.ids.len()
+    let output = if print || verify {
+        if std.sys.Fs.exists("$index-wal")? || std.sys.Fs.exists("$index-journal")? {
+            fail check_error("expected a standalone published index")
+        }
+        let base = if folder { root.clone() } else { "$root/data/archive" }
+        let manifest = check_manifest(base, index, mut plan.files, folder)?
+        if verify {
+            let expected = std.sys.Fs.read_regular_bounded_nofollow(args[2], manifest.len())?
+            if expected.len() != manifest.len() || !std.bytes.eq(expected.view_of(), manifest) {
+                fail check_error("manifest mismatch")
+            }
+            "Verified index and ${plan.files.len()} source files.\n"
+        } else { manifest }
+    } else { "Checked index and $count document references.\n" }
+    if std.sys.Fs.stat(index)? != st { fail check_error("index changed during check") }
+    std.sys.Stdio.write_out(output)?
+}
+
+test "cautio check: manifest covers source bytes, quoted paths and the exact published index" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-hashes")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let index = "$dir/index"
+        let name = "line\nbreak.txt"
+        std.sys.Fs.write_atomic(index, "index bytes")?
+        std.sys.Fs.write_atomic("$dir/$name", "abc")?
+        std.sys.Fs.write_atomic("$dir/a", "")?
+        let files: Vec<str> = [name.clone(), "a"]
+        let baseline = check_manifest(dir, index, mut files, true)?
+        assert files[0] == "a"
+        assert baseline.contains("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  \"line\\nbreak.txt\"\n")
+        assert baseline == check_manifest(dir, index, mut files, true)?
+        std.sys.Fs.write_atomic("$dir/$name", "xyz")?
+        assert baseline != check_manifest(dir, index, mut files, true)?
+        std.sys.Fs.write_atomic("$dir/$name", "abc")?
+        std.sys.Fs.write_atomic(index, "other index")?
+        assert baseline != check_manifest(dir, index, mut files, true)?
+    }
+}
+
+test "cautio check: validate archive references and detect edits that leave index.json alone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-verify")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let archive = "$root/data/archive"
+        let index = "$root/text.sqlite3"
+        std.sys.Fs.make_dir_all("$archive/123/nested")?
+        {
+            let db = bsqlite.Database.open_rw("$root/data/index.sqlite3")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE core_snapshot(id TEXT PRIMARY KEY, timestamp TEXT);
+                INSERT INTO core_snapshot VALUES('11111111222233334444555555555555','123')")?
+        }
+        let meta = "$archive/123/index.json"
+        std.sys.Fs.write_atomic(meta, "{\"snapshot_id\":\"11111111-2222-3333-4444-555555555555\"}")?
+        std.sys.Fs.write_atomic("$archive/123/htmltotext.txt", "original")?
+        std.sys.Fs.write_atomic("$archive/123/nested/item", "asset")?
+        let changes = Map.new<str, i64>()
+        changes.insert("123", std.sys.Fs.stat(meta)?.modified.ns)
+        write_changes(index, false, archive, changes, Map.new<str, i64>())?
+        let plan = check_index(root, index, false, true)?
+        assert plan.ids.len() == 1 && plan.files.len() == 3
+        let baseline = check_manifest(archive, index, mut plan.files, false)?
+        std.sys.Fs.write_atomic("$archive/123/htmltotext.txt", "modified")?
+        assert check_index(root, index, false, false)?.ids.len() == 1
+        assert baseline != check_manifest(archive, index, mut plan.files, false)?
+        {
+            let db = bsqlite.Database.open_rw("$root/data/index.sqlite3")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE core_snapshot SET id='22222222222222222222222222222222'")?
+        }
+        assert try { let _ = check_index(root, index, false, false)?; false } catch {
+            std.sys.IoError { .. } => true, _ => false,
+        }
+        std.sys.Fs.remove(meta)?
+        assert try { let _ = check_index(root, index, false, false)?; false } catch {
+            std.sys.IoError { .. } => true, _ => false,
+        }
+    }
+}
