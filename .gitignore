@@ -28,6 +28,10 @@
 *.warc.gz
 
 # Local settings and logs
+.cautio-trust/
+key.pem
+signer.pem
+*.p7m
 .env
 .env.*
 !.env.example
