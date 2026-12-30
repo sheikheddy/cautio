@@ -24,6 +24,8 @@ In the interactive picker: type to filter (`Ctrl+U`/`Ctrl+W`/`Ctrl+K` edit query
 
 `CAUTIO_DIR` / `ARCHIVEBOX_DIR` select the target library (`~/archivebox` by default when `data/index.sqlite3` exists). In ArchiveBox mode, the expected metadata database is `data/index.sqlite3`, captures live in `data/archive/<timestamp>/`, and `ARCHIVEBOX_URL` defaults to `http://127.0.0.1:8000` (tested on macOS with ArchiveBox 0.7.2). In standalone folder mode, source directories are never modified; per-folder FTS5 indexes are stored privately in `$XDG_CACHE_HOME/cautio/` (default `~/.cache/cautio/`, overridable with `CAUTIO_CACHE_DIR`). Use a local filesystem.
 
+The [synthetic telemetry benchmark](benchmarks/README.md) measures folder indexing and CLI search and checks how the cache handles edits.
+
 ## Index and privacy
 
 Folder mode refreshes its cache on startup, search, preview, and explicit indexing. It checks file size and modification time, so a same-size edit with a preserved timestamp requires touching the file. A failed refresh leaves the previous index on disk and reports an error. The scan covers at most 20,000 documents and descends up to 16 directories. Folder queries are never counted.
