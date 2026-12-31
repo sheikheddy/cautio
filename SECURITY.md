@@ -1,6 +1,8 @@
 # Security and conformance reporting
 
-[Report a vulnerability privately on GitHub](https://github.com/sheikheddy/cautio/security/advisories/new). Use this form for suspected security or privacy problems, including conformance issues that could affect the integrity of a verification result. Sign in to GitHub to submit your report directly to the maintainers.
+Email **[security@abdur-raheem.com](mailto:security@abdur-raheem.com)** to report vulnerabilities, privacy concerns or suspected conformance issues in Cautio.
+
+You can also [report a vulnerability privately on GitHub](https://github.com/sheikheddy/cautio/security/advisories/new). Sign in to GitHub to use the form.
 
 Keep sensitive details out of public issues. For a non-sensitive conformance question, [open an issue](https://github.com/sheikheddy/cautio/issues/new).
 
