@@ -1,0 +1,59 @@
+namespace cautio
+
+priv extern service DarwinAccess {
+    @target(os:"macos")
+    fn uid() -> u32 = "geteuid";
+    @target(os:"macos")
+    fn stat(fd: i32, @ptr mut info: [u32]) -> i32 = "fstat";
+    @target(os:"macos")
+    fn error() -> std.ffi.Ptr<i32> = "__error";
+    @target(os:"macos")
+    fn copy_int(@ptr mut dst:[i32], src: std.ffi.Ptr<i32>, len:u64) -> u64 = "memcpy";
+    @target(os:"macos")
+    fn acl(fd: i32, kind: i32) -> u64 = "acl_get_fd_np";
+    @target(os:"macos")
+    fn entry(list: u64, which: i32, @ptr mut out: [u64]) -> i32 = "acl_get_entry";
+    @target(os:"macos")
+    fn tag(entry: u64, @ptr mut tag: [u32]) -> i32 = "acl_get_tag_type";
+    @target(os:"macos")
+    fn mask(entry: u64, @ptr mut perms: [u64]) -> i32 = "acl_get_permset_mask_np";
+    @target(os:"macos")
+    fn free(list: u64) -> i32 = "acl_free";
+}
+
+priv fn readonly_grant(mask: u64) -> bool {
+    // Darwin ACL_READ_DATA, EXECUTE, READ_ATTRIBUTES, READ_EXTATTRIBUTES,
+    // READ_SECURITY and SYNCHRONIZE. Any unknown access bit fails closed.
+    let allowed = 2u64 | 8 | 128 | 512 | 2048 | 1048576
+    (mask & allowed) == mask
+}
+
+priv fn darwin_access(fd: i32, policy: AccessPolicy) -> bool needs { DarwinAccess } {
+    if !(std.os.target() is .MacOs) { return false }
+    // Darwin arm64 and x86_64 struct stat has a 32-bit uid at byte 16.
+    let info: [u32; 40] = [0; 40]
+    if DarwinAccess.stat(fd,mut info)!=0 { return false }
+    if info[4]!=DarwinAccess.uid() && (policy is .Private || info[4]!=0) { return false }
+    let acl = DarwinAccess.acl(fd,256)
+    let num: [i32;1] = [0]
+    if acl==0 { let _ = DarwinAccess.copy_int(mut num,DarwinAccess.error(),4); return num[0]==2 }
+    defer { let _ = DarwinAccess.free(acl) }
+    let which = 0i32
+    let entry: [u64;1] = [0]
+    let tag: [u32;1] = [0]
+    let perms: [u64;1] = [0]
+    loop {
+        if DarwinAccess.entry(acl,which,mut entry)!=0 {
+            let _ = DarwinAccess.copy_int(mut num,DarwinAccess.error(),4)
+            return which == -1 && num[0]==22
+        }
+        if DarwinAccess.tag(entry[0],mut tag)!=0 { return false }
+        which = -1
+        if tag[0]==2 { continue }
+        if policy is .Private || tag[0]!=1 || DarwinAccess.mask(entry[0],mut perms)!=0 || !readonly_grant(perms[0]) { return false }
+    }
+}
+test "Darwin ACL read grants exclude writes and unknown bits" {
+    assert readonly_grant(2|8|128|512|2048|1048576)
+    for bit in [1u64,4,16,32,64,256,1024,4096,8192,32768] { assert !readonly_grant(bit|2) }
+}

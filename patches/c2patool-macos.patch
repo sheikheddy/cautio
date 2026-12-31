@@ -1,0 +1,33 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -52,11 +52,7 @@
+ # version instead -- crates.io requires every dependency to resolve to a
+ # published version, so this branch is never itself published.
+ #
+-# The crypto backend feature is target-conditional, split below: `openssl`
+-# doesn't compile for wasm32 (c2pa-rs's own openssl dependency is itself
+-# gated to `not(target_arch = "wasm32")`), so the wasi target needs
+-# `rust_native_crypto` instead. Keep the two feature lists (everything
+-# except the backend name) in sync by hand.
++# Local Apple silicon build. Only the OpenSSL backend is used.
+ [target.'cfg(not(target_os = "wasi"))'.dependencies]
+ c2pa = { version = "0.92.0", features = [
+     "openssl",
+@@ -74,17 +70,6 @@
+     "Win32_System_LibraryLoader",
+ ] }
+ 
+-[target.'cfg(target_os = "wasi")'.dependencies]
+-c2pa = { version = "0.92.0", default-features = false, features = [
+-    "rust_native_crypto",
+-    "fetch_remote_manifests",
+-    "file_io",
+-    "add_thumbnails",
+-    "pdf",
+-] }
+-wasi = "0.14"
+-wstd = "0.5"
+-
+ [package.metadata.cargo-udeps.ignore]
+ development = ["mockall"]
+ 

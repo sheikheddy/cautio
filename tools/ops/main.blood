@@ -1,0 +1,120 @@
+namespace ops
+priv const SYS: str = "/usr/bin:/bin:/usr/sbin:/sbin"
+priv extern service Mask { fn mask(n:u32) -> u32 = "umask"; }
+priv fn reject(s:str) -> std.sys.IoError { std.sys.io(.Invalid,s) }
+priv fn need(ok:bool,s:str) fails { std.sys.IoError } { if !ok { fail reject(s) } }
+priv fn sha(bytes:[u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+priv fn utf(bytes:[u8])->str fails { std.sys.IoError } {
+    try { std.text.from_utf8_slice(bytes)? } catch { _ => fail reject("invalid UTF8") }
+}
+priv fn read(p:str)->str needs { std.sys.Fs } fails { std.sys.IoError } { utf(std.sys.Fs.read(p)?)? }
+priv fn put(p:str,s:str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(p,std.bytes.of_str(s))? }
+priv fn copy(a:str,b:str) needs { std.sys.Fs } fails { std.sys.IoError } { let _ = std.sys.Fs.copy_file(a,b)? }
+priv fn mkdir(p:str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(p,448)? }
+priv fn abs(p:str)->str needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.resolve(p)? }
+priv fn pin(p:str,hash:str) needs { std.sys.Fs } fails { std.sys.IoError } { need(sha(std.sys.Fs.read(p)?)==hash,"unexpected SHA-256 $p")? }
+priv fn safe(p:str,max:u64)->Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(p,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    need(st.kind is .File && st.nlink==1 && st.len<=max,"invalid input $p")?
+    let data = std.sys.Fs.read_exact_at(fd,0,st.len)?
+    need(std.sys.Fs.stat_fd(fd)?==st && std.sys.Fs.stat(p)?==st,"changed $p")?
+    data
+}
+priv fn emit(s:str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$s\n")? }
+priv fn env(k:str)->str needs { std.sys.Env } { std.sys.Env.var(k)??"" }
+priv fn command(dir:str, program:str,move args:Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(program)
+    c.cwd=dir.clone()
+    c.args=move args
+    c.timeout_ns=900000000000
+    c
+}
+priv fn output(cmd:std.sys.Command,ok:bool) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let r=std.sys.run_bytes(cmd,16777216)?
+    if r.truncated || r.timed_out || (if ok { !(r.status is .Code {code:0}) } else { !(r.status is .Code {code}) || r.status is .Code {code:0} }) {
+        fail reject("unexpected result from ${cmd.program} ${std.text.from_utf8(r.stderr)??""} ${std.text.from_utf8(r.stdout)??""}")
+    }
+    utf(r.stdout)?
+}
+priv fn run(dir:str,program:str,move args:Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } { output(command(dir,program,move args),true)? }
+priv fn call(dir:str,program:str,move args:Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } { let _=run(dir,program,move args)? }
+priv fn isolated(dir:str,program:str,move args:Vec<str>,extra:Vec<str>)->str needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd=command(dir,program,move args)
+    let e:Vec<str>=["PATH=$SYS"]
+    for v in extra { e.push(v.clone()) }
+    cmd.env=.Some(move e)
+    output(cmd,true)?
+}
+priv fn tool(dir:str,prog:str,move args:Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } { let _=isolated(dir,prog,move args,[])? }
+priv fn log_exec(cmd:std.sys.Command) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c=cmd.clone()
+    c.stdout=.Inherit
+    c.stderr=.Inherit
+    let result=std.sys.Process.run_status(c)?
+    need(result.status is .Code {code:0},"command failed ${cmd.program}")?
+}
+priv fn dispatch(a:Vec<str>,tmp:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    if fixture_dispatch(std.sys.Process.self_path()?,a)? { return }
+    if a.len()==2 && a[0]=="cli-suite" { let bin=abs(a[1])?; search_checks(tmp,bin)?; archive_checks(tmp,bin)?; memory_checks(tmp,bin)?; context_suite(tmp,bin)?; return }
+    if a.len()==2 && a[0]=="mac-suite" { mac_checks(tmp,abs(a[1])?)?; return }
+    if a.len()==1 && a[0]=="build-mac" { build_mac(tmp)?; return }
+    need(!a.is_empty(),"expected operation")?
+    if a.len()==2 && a[0]=="verify-runtime" { verify_runtime(a[1])?; emit("Verified receipt runtime")?; return }
+    if a.len()==4 && a[0]=="build-runtime" { build_runtime(tmp,a[1],RuntimeInputs { src:a[2], tarball:a[3] })?; return }
+    if a.len()==3 && a[0]=="seal" { emit(seal(a[1],a[2])?)?; return }
+    if a.len()==4 && a[0]=="verify-image" { verify_image(a[1],a[2],a[3])?; return }
+    if a.len()>=5 && a[0]=="recover" { emit(std.json.encode(recover(a[1],a[2],a[3],a.slice(4,a.len()))?))?; return }
+    if a.len()==4 && a[0]=="pack" { package_build(a[1],a[2],a[3])?; return }
+    if a.len()>=2 && a[0]=="package" {
+        for i in 1..a.len() {
+            let packed=safe(a[i],25000000)?
+            let _=package_data(package_id(a[i])?,packed,"")?
+            emit("${sha(packed)}  ${a[i]}")?
+        }
+        return
+    }
+    if a.len()>=4 && a[0]=="ground" { ground(a[1],a[2],a.slice(3,a.len()))?; return }
+    if a.len()==3 && a[0]=="build-satellite" { build_flight(abs(tmp)?,a[1],a[2])?; return }
+    if a.len()==4 && a[0]=="build-reader" { emit(build_reader(tmp,ReaderManifest { path:a[1], key:a[2] },a[3])?)?; return }
+    if (a.len()==7 && a[0]=="record") || (a.len()==8 && a[0]=="check-record") { emit(record_reader(a)?)?; return }
+    if a.len()==5 && a[0]=="accept" { verify_image(a[1],a[2],a[3])?; let _=recover(a[1],a[2],a[4],[a[3].clone()])?; return }
+    if a.len()==4 && a[0]=="rehearse" { rehearse(tmp,RehearsalPackage { path:a[1], pin_text:a[2] },a[3])?; return }
+    if a.len()==2 && a[0]=="reader-trial" { reader_trial(tmp,a[1])?; return }
+    if a.len()==4 && a[0]=="handoff" { handoff(tmp,TrialEdition { trial:a[1], key:a[2] },a[3])?; return }
+    if a.len()==1 && a[0]=="fixture" { std.sys.Stdio.write_out(fixture())?; return }
+    if a.len()==3 && a[0]=="context-suite" { context_suite(abs(a[2])?,abs(a[1])?)?; return }
+    if a.len()==2 && a[0]=="inventory" { emit(inventory_json(a[1])?)?; return }
+    if a.len()==5 && a[0]=="stage-mac" { stage(abs(tmp)?,a)?; return }
+    if a.len()==2 && a[0]=="runtime-suite" { runtime_suite(abs(tmp)?,abs(a[1])?)?; return }
+    if a.len()==2 && a[0]=="log-suite" { log_checks(tmp,abs(a[1])?)?; return }
+    if a.len()==2 && a[0]=="receipt-suite" { receipt_checks(tmp,abs(a[1])?,false,"")?; return }
+    if (a.len()==2 || a.len()==3) && a[0]=="signer-suite" { receipt_checks(tmp,abs(a[1])?,true,if a.len()==3 {a[2].clone()} else {""})?; return }
+    if a.len()==2 && a[0]=="ci" { run_ci(abs(tmp)?,a[1])?; return }
+    if a.len()==2 && a[0]=="ci-inner" { suite(abs(tmp)?,a[1])?; return }
+    if std.sys.Process.self_path()?.ends_with("/ci-stale") { stale(a)?; return }
+    if a.len()==3 && a[0]=="verify-tools" { emit("Verified ${verify_tools(a[1],a[2])?} files")?; return }
+    if a.len()==2 && a[0]=="preflight-suite" { preflight_suite(tmp,abs(a[1])?)?; return }
+    if a.len()==2 && a[0]=="evidence-suite" { evidence_suite(tmp,abs(a[1])?)?; return }
+    if a.len()==2 && a[0]=="routing-suite" { routing_suite(tmp,abs(a[1])?)?; return }
+    if a.len()==4 && a[0]=="transfer-trial" { transfer_trial(tmp,TransferSource { source:a[1], anchor:a[2] },a[3])?; return }
+    if a.len()==2 && a[0]=="harness" { harness(abs(tmp)?,a[1],"")?; return }
+    if a.len()==3 && a[0]=="standalone" { harness(abs(tmp)?,a[2],a[1])?; return }
+    if a.len()==6 && a[0]=="validate-receipt" { validate_time(abs(tmp)?,a)?; return }
+    if a.len()==4 && a[0]=="receipt-rubric" { score(abs(tmp)?,a[1],RubricTools { public:a[2], interpreter:a[3] })?; return }
+    fail reject("unknown operation")
+}
+pub fn main() needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Stdio } fails { std.sys.IoError } {
+    provide { Mask } { let _=Mask.mask(63) }
+    let a=std.os.args()
+    try {
+        if a.len()==3 && a[0]=="scan" {scan(a[1],a[2])?; return}
+        let t=std.r#test.TempDir.with_prefix("cautio-ops")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        dispatch(a,std.r#test.TempDir.path(t))?
+    } catch {
+        std.json.Bad {..} => fail reject("invalid JSON"),
+        std.sys.IoError {kind,path} => { std.sys.Stdio.eprintln(path); fail std.sys.io(kind,path) }
+    }
+}

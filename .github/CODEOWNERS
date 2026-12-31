@@ -1,0 +1,15 @@
+# Keep the merge gate, toolchain, security boundaries and tests under review.
+/.github/ @sheikheddy
+/AGENTS.md @sheikheddy
+/.gitignore @sheikheddy
+package.blood @sheikheddy
+workspace.blood @sheikheddy
+package.lock @sheikheddy
+/tools/ @sheikheddy
+/benchmarks/ @sheikheddy
+/tests/ @sheikheddy
+/patches/ @sheikheddy
+/*.blood @sheikheddy
+/.gitattributes @sheikheddy
+/SECURITY.md @sheikheddy
+/docs/ @sheikheddy

@@ -1,0 +1,81 @@
+namespace bench
+
+test "production requires a ready single H200 and SNP with debug off" {
+    let ready = r#"{"devices":1,"cpu":3,"gpu":1,"environment":2,"cc":1,"devtools":0,"ready":1}"#
+    production(parse(ready)?)?
+    production(parse(ready.replace("\"cpu\":3","\"cpu\":4"))?)?
+    for off in ["\"devices\":1","\"cpu\":3","\"gpu\":1","\"environment\":2","\"cc\":1","\"devtools\":0","\"ready\":1"] {
+        let field = off.split(":")[0]
+        let changed = ready.replace(off,"$field:9")
+        let invalid: Option<()> = try production(parse(changed)?)
+        assert invalid.is_none()
+    }
+    let live = r#"{"cc":0,"cpu":0,"devices":2,"devtools":0,"environment":0,"gpu":1,"ready":0}"#
+    let invalid: Option<()> = try production(parse(live)?)
+    assert invalid.is_none()
+}
+
+test "SNP fields bind the guest launch CPU privilege policy and challenge" {
+    // These are unsigned layout tests only. No synthetic key enters the trust store.
+    let r: [u8;1184] = [0;1184]
+    r[0]=3; r[10]=2; r[52]=1; r[80]=1; r[144]=9; r[320]=7; r[392]=26; r[393]=2; r[416]=5
+    for k in [56u64,384,480,496] { r[k]=2 }
+    let data=std.enc.hex_str(r[80..144])
+    let p=Approval { measurement:std.enc.hex_str(r[144..192]), tcb:std.enc.hex_str(r[56..64]), chip:std.enc.hex_str(r[416..480]) }
+    let id=snp_claims(r,p,data)?
+    assert id==sha(r[320..352])
+    for k in [0u64,10,48,52,56,76,80,144,384,392,393,416,480,496] {
+        r[k]=r[k]^8
+        let invalid:Option<str>=try snp_claims(r,p,data)
+        assert invalid.is_none()
+        r[k]=r[k]^8
+    }
+    r[10]=6
+    let migrate:Option<str>=try snp_claims(r,p,data)
+    assert migrate.is_none()
+    r[10]=2
+    r[72]=4
+    let other_key:Option<str>=try snp_claims(r,p,data)
+    assert other_key.is_none()
+    let short:Option<str>=try snp_claims(r[0..1183],p,data)
+    assert short.is_none()
+}
+
+test "Hopper state includes measurements and opaque attributes while tolerating NVML padding" {
+    assert pem_chain("pem\n\0\0\0")?=="pem\n"
+    for bad_input in ["","a\0b","\0\0"] {
+        let invalid:Option<str>=try pem_chain(bad_input)
+        assert invalid.is_none()
+    }
+    let r:[u8;177]=[0;177]
+    r[42]=1; r[45]=3; r[78]=1; r[80]=5
+    let profile=measured_gpu(r)?
+    r[46]=1
+    assert measured_gpu(r)?==profile
+    r[45]=4
+    assert measured_gpu(r)?!=profile
+    r[45]=3; r[80]=4
+    assert measured_gpu(r)?!=profile
+    r[78]=9
+    let malformed:Option<str>=try measured_gpu(r)
+    assert malformed.is_none()
+}
+
+test "Mac nonce binds the receipt bytes session key and platform approval" {
+    let sw = sha("guest")
+    let policy = sha("software")
+    let salt = sha("salt")
+    let p = Approval { pin:sha("deployment") }
+    let c = Chain { run:"one", key:sha("key"), raw:"{}\n", sw, points:[3], receipts:[sha("receipt")] }
+    let req = challenge(c,0,policy,salt,p)?
+    assert get(parse(req)?,"platform_pin")?==p.pin
+    assert challenge(c,0,policy,salt,Approval {})?!=req
+    assert challenge(c,0,policy,sha("fresh"),p)?!=req
+    c.raw="[]\n"
+    assert challenge(c,0,policy,salt,p)?!=req
+    c.raw="{}\n"; c.key=sha("other")
+    assert challenge(c,0,policy,salt,p)?!=req
+    c.key=sha("key"); c.receipts[0]=sha("another receipt")
+    assert challenge(c,0,policy,salt,p)?!=req
+    assert report_data(sha(req),"gpu1")?!=report_data(sha(req),"gpu2")?
+}

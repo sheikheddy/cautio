@@ -1,0 +1,118 @@
+namespace bench
+
+priv struct Chain {
+    run: str, key: str = "", prev: str = "null", ack: str = "null", raw: str = "",
+    answer: str = "", sw: str = "", count: u64 = 0, last: u64 = 0, eos: bool = false,
+    metered: bool = true, single: bool = false, done: bool = false, a: u64 = 0, b: u64 = 0, total: u64 = 0,
+    receipts: Vec<str> = [], points: Vec<u64> = [],
+}
+priv fn fields(d: std.json.Cursor, names: str) fails { std.json.Bad, std.sys.IoError } {
+    let want = " ack kind previous run seq server_ns signature $names "
+    let it = d
+    let count = 0u64
+    while it.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        check(!k.contains(" ") && want.contains(" $k "),"unknown field $k")?
+        count+=1
+    }
+    check(count == names.split(" ").len()+7, "wrong field count")?
+}
+priv fn pair(d: std.json.Cursor,k: str) -> (u64,u64) fails { std.json.Bad,std.sys.IoError } {
+    let arr = d.field(k)?
+    let .Some(first) = arr.next_elem()? else { fail bad(k) }
+    let x = first.as_u64()?
+    let .Some(second) = arr.next_elem()? else { fail bad(k) }
+    let y = second.as_u64()?
+    check(arr.next_elem()?.is_none() && x>0 && y>0 && x<9223372036854775808u64 && y<9223372036854775808u64,k)?
+    (x,y)
+}
+priv fn accept(mut c: Chain, row: str, legacy: bool) -> bool fails { std.sys.IoError,std.json.Bad } {
+    check(!c.done && row.len()<8192 && c.count<66,"oversized or trailing record")?
+    let d = parse(row)?
+    let kind = get(d,"kind")?
+    if c.count==0 { c.key = get(d,"source_key")? }
+    authenticate(c.key,row,"")?
+    let stamp = num(d,"server_ns")?
+    check(stamp>=c.last && stamp>0 && num(d,"seq")?==c.count && get(d,"run")?==c.run &&
+          text(d.field("previous")?.raw()?)?==c.prev && text(d.field("ack")?.raw()?)?==c.ack,"wrong session, time, order or receipt")?
+    c.last = stamp
+    if c.count==0 {
+        let names = "source_key host model revision prompt max_tokens gpu_index gpu_name"
+        check(kind=="start" && get(d,"host")?==HOST && get(d,"model")?==MODEL && get(d,"revision")?==REV &&
+              get(d,"prompt")?==PROMPT && get(d,"gpu_name")?==GPU && num(d,"gpu_index")?==0 && num(d,"max_tokens")?==64,"wrong header")?
+        c.single = d.get_field("deployment")?.is_some()
+        if c.single {
+            check(get(d,"deployment")?=="snp-h200" && get(d,"engine")?=="Blood Qwen3 BF16" &&
+                  hex(get(d,"software")?,64) && num(d,"cuda_devices")?==1,"wrong single-device profile")?
+            names.push(" deployment")
+        } else {
+            let _ = pair(d,"limits_mw")?
+            names.push(" limits_mw")
+        }
+        c.metered = d.get_field("cuda_devices")?.is_some()
+        if c.metered {
+            check(num(d,"cuda_devices")?==1,"more than one GPU")?
+            names.push(" cuda_devices")
+            if d.get_field("engine")?.is_some() {
+                check(get(d,"engine")?=="Blood Qwen3 BF16","unknown inference engine")?
+                names.push(" engine")
+            } else {
+                check(get(d,"torch_version")?!="" && get(d,"transformers_version")?!="","missing versions")?
+                names.push(" torch_version transformers_version")
+            }
+            if d.get_field("software")?.is_some() {
+                c.sw=get(d,"software")?
+                check(hex(c.sw,64),"wrong measurement")?
+                names.push(" software")
+            }
+        } else { check(legacy,"missing telemetry")? }
+        fields(d,names)?
+        if c.single { c.metered=false }
+    } else if kind=="token" {
+        fields(d,if c.metered { "token_id piece board_mw" } else { "token_id piece" })?
+        let piece = get(d,"piece")?
+        check(!c.eos && c.count<=64 && piece!="" && !piece.contains("�"),"unexpected token")?
+        c.eos = num(d,"token_id")?==151645
+        check(c.eos==(piece=="<|im_end|>"),"invalid EOS")?
+        if !c.eos { c.answer.push(piece) }
+        if c.metered {
+            let (a,b) = pair(d,"board_mw")?
+            c.a = std.num.max(c.a,a)
+            c.b = std.num.max(c.b,b)
+            c.total = std.num.max(c.total,a+b)
+        }
+    } else {
+        fields(d,if c.single { "tokens text stop elapsed_ns cuda_peak_bytes" } else { "tokens text stop samples energy_mj elapsed_ns peak_mw combined_peak_mw cuda_peak_bytes" })?
+        let n = num(d,"tokens")?
+        let stop = get(d,"stop")?
+        check(kind=="end" && n==c.count-1 && n>0 && get(d,"text")?==c.answer &&
+            (if c.eos { stop=="eos" } else { n==64 && stop=="limit" }),"invalid end or transcript")?
+        check(num(d,"elapsed_ns")?>0 && num(d,"cuda_peak_bytes")?>0,"empty run")?
+        if !c.single {
+            let (a,b) = pair(d,"peak_mw")?
+            let total = num(d,"combined_peak_mw")?
+            let _ = pair(d,"energy_mj")?
+            check(a>=c.a && b>=c.b && total>=c.total && total>=a && total>=b && total<=a+b &&
+                  num(d,"samples")?>=n,"impossible telemetry")?
+        }
+        c.done = true
+    }
+    let boundary = c.done || c.count%8==0
+    c.raw.push("$row\n")
+    c.prev = q(sha("$row\n"))
+    c.count+=1
+    boundary
+}
+priv fn filename(c: Chain) -> str {
+    if c.done { return "events.c2pa" }
+    let i = c.count-1
+    if i<10 { "prefix-00$i.c2pa" } else { "prefix-0$i.c2pa" }
+}
+priv fn metadata(c: Chain) -> str {
+    "{\"complete\":${c.done},\"previous_receipt\":${c.ack},\"records\":${c.count},\"run\":${q(c.run)},\"sha256\":\"${sha(c.raw)}\"}"
+}
+priv fn remember(mut c: Chain, receipt: str) {
+    c.ack = q(receipt)
+    c.receipts.push(receipt.clone())
+    c.points.push(c.raw.len())
+}

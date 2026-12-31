@@ -4,7 +4,8 @@ priv const FOLDER_MAX_FILES: u64 = 20000
 priv const FOLDER_MAX_DEPTH: u64 = 16
 
 priv enum SourceMode { ArchiveBox { root: str }, Folder { root: str } }
-priv struct FolderFile { mtime: i64, size: i64, kind: str }
+priv struct FolderFile { mtime: i64, size: i64, kind: str, changed: i64 = 0 }
+@derive(Copy)
 priv struct FolderStats { total: u64, updated: u64, removed: u64 }
 
 priv fn hex_u64(v: u64) -> str {
@@ -46,30 +47,48 @@ priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     (try { std.sys.Fs.exists(path)? && (std.sys.Fs.stat(path)?.kind is .Dir) }).ok() ?? false
 }
 
-priv fn cache_base() -> str needs { std.sys.Env } {
-    let c = std.sys.Env.var("CAUTIO_CACHE_DIR").unwrap_or("")
-    if c != "" { return c }
-    let x = std.sys.Env.var("XDG_CACHE_HOME").unwrap_or("")
-    if x != "" { return "$x/cautio" }
-    let h = std.sys.Env.var("HOME").unwrap_or("")
-    if h != "" { "$h/.cache/cautio" } else { "/tmp/cautio-cache" }
+priv fn cache_base() -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    let custom = std.sys.Env.var("CAUTIO_CACHE_DIR").unwrap_or("")
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME").unwrap_or("")
+    let home = std.sys.Env.var("HOME").unwrap_or("")
+    let dir = if custom != "" { custom }
+        else if xdg != "" { "$xdg/cautio" }
+        else if home != "" { "$home/.cache/cautio" }
+        else { fail check_error("set HOME or an absolute CAUTIO_CACHE_DIR") }
+    if !dir.starts_with("/") { fail check_error("expected an absolute cache directory") }
+    dir
 }
 
-priv fn folder_cache_dir(root: str) -> str needs { std.sys.Env } {
-    "${cache_base()}/${hex_u64(fnv64(14695981039346656037, root))}"
+priv fn folder_cache_dir(root: str) -> str needs { std.sys.Env, std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
+    let base = cache_base()?
+    if std.sys.Fs.exists(base)? {
+        let st = std.sys.Fs.stat(base)?
+        if !(st.kind is .Dir) || (st.mode & 18u16) != 0 { fail check_error("unsafe cache directory") }
+        check_mac_access(base, st, .Private)?
+    }
+    let dir = "${std.sys.Fs.resolve(base)?}/${hex_u64(fnv64(14695981039346656037, root))}"
+    if std.sys.Fs.exists(dir)? { private_dir(dir)? }
+    dir
 }
 
-priv fn folder_index_path(root: str) -> str needs { std.sys.Env } { "${folder_cache_dir(root)}/text.sqlite3" }
+priv fn folder_index_path(root: str) -> str needs { std.sys.Env, std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
+    let index = "${folder_cache_dir(root)?}/text.sqlite3"
+    if std.sys.Fs.exists(index)? {
+        private_file(index)?
+        published_index(index)?
+    }
+    index
+}
 
 priv fn resolve_source(explicit: str) -> SourceMode needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let requested = if explicit != "" { explicit.clone() } else { configured_root() }
     if requested != "" {
         let r = std.sys.Fs.resolve(requested)?
         if !(std.sys.Fs.stat(r)?.kind is .Dir) { fail std.sys.io(.NotDir, r) }
-        return if has_library(r)? { SourceMode.ArchiveBox { root: r } } else { SourceMode.Folder { root: r } }
+        return if has_collections(r)? { SourceMode.ArchiveBox { root: r } } else { SourceMode.Folder { root: r } }
     }
     let home = std.sys.Env.var("HOME").unwrap_or("")
-    if home != "" && has_library("$home/archivebox")? { return SourceMode.ArchiveBox { root: "$home/archivebox" } }
+    if home != "" && has_collections("$home/archivebox")? { return SourceMode.ArchiveBox { root: std.sys.Fs.resolve("$home/archivebox")? } }
     // No ArchiveBox found: index CWD, or ~/Downloads if launched from $HOME or /.
     let cwd = std.sys.Fs.resolve(".")?
     let hr = if home != "" && is_dir(home) { (try std.sys.Fs.resolve(home)).ok() ?? home.clone() } else { home }
@@ -94,33 +113,32 @@ priv fn skip_dir(name: str) -> bool {
         || name == "Applications" || name == "Photos Library.photoslibrary"
 }
 
-priv fn folder_scan(root: str) -> Map<str, FolderFile> needs { std.sys.Fs } {
+priv fn folder_scan(root: str, complete: bool) -> Map<str, FolderFile> needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
     let out = Map.new<str, FolderFile>()
-    let dirs: Vec<str> = [""]
-    let depths: Vec<u64> = [0]
-    let pref = if root == "/" { "/" } else { "$root/" }
-    while !dirs.is_empty() && out.len() < FOLDER_MAX_FILES {
-        let .Ok(rel_dir) = (try dirs.pop()) else { break }
-        let .Ok(depth) = (try depths.pop()) else { break }
-        let abs = if rel_dir == "" { root.clone() } else { "$root/$rel_dir" }
-        let .Ok(entries) = (try std.sys.Fs.list(abs)) else { continue }
-        for e in entries {
-            if out.len() >= FOLDER_MAX_FILES { break }
+    let budget = WalkBudget { remaining: 250000 }
+    let dirs: Vec<(str, u64)> = [("", 0)]
+    while !dirs.is_empty() {
+        let .Ok((rel_dir, depth)) = (try dirs.pop()) else { break }
+        let abs = std.path.join(root, rel_dir)
+        if std.sys.Fs.resolve(abs)? != abs { fail check_error("folder changed during scan") }
+        for e in walk_entries(abs, rel_dir.len(), mut budget)? {
             if e.name == "" || e.name.byte(0) == '.' { continue }
             let rel = if rel_dir == "" { e.name.clone() } else { "$rel_dir/${e.name}" }
             if e.kind is .Dir {
-                if depth < FOLDER_MAX_DEPTH && !skip_dir(e.name) { dirs.push(rel); depths.push(depth + 1) }
+                if skip_dir(e.name) { continue }
+                if depth < FOLDER_MAX_DEPTH { dirs.push((rel, depth + 1)) }
+                else if complete { fail check_error("folder exceeds the scan depth limit") }
             } else if e.kind is .File {
                 let kind = doc_kind(e.name)
                 if kind == "" { continue }
-                let meta = try {
-                    let res = std.sys.Fs.resolve("$root/$rel")?
-                    if !res.starts_with(pref) { fail std.sys.io(.Invalid, res) }
-                    let st = std.sys.Fs.stat(res)?
-                    if !(st.kind is .File) { fail std.sys.io(.Invalid, res) }
-                    (st.modified.ns, st.len.to_i64())
+                if out.len() >= FOLDER_MAX_FILES {
+                    if complete { fail check_error("folder exceeds the document limit") }
+                    return out
                 }
-                if meta is .Ok((mtime, size)) { out.insert(rel, FolderFile { mtime, size, kind }) }
+                let path = regular_path(root, rel)?
+                if path == "" { fail check_error("file changed during scan") }
+                let st = std.sys.Fs.stat(path)?
+                out.insert(rel, FolderFile { mtime: st.modified.ns, size: st.len.to_i64(), kind, changed: st.changed.ns })
             }
         }
     }
@@ -168,14 +186,14 @@ priv fn extract_md_title(input: str) -> str {
     ""
 }
 
-priv fn extract_folder_doc(path: str, rel: str, kind: str, names: Map<str, str>) -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+priv fn extract_folder_doc(path: str, rel: str, kind: str, names: Map<str, str>) -> (str, str) needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let fallback = clean_field(folder_basename(rel))
     if kind == "pdf" {
-        if (try prefix(path, 5)).ok() is .Some(hdr) && is_pdf(hdr) { return (fallback, run_pdftotext(path)) }
+        if is_pdf(prefix(path, 5)?) { return (fallback, run_pdftotext(path)) }
         return (fallback, "")
     }
     let lim: u64 = if kind == "html" { 16777216 } else { 8388608 }
-    let .Ok(data) = (try prefix(path, lim)) else { return (fallback, "") }
+    let data = prefix(path, lim)?
     if is_pdf(data) || data.slice(0, std.num.min<u64>(data.len(), 1024)).contains(0u8) { return (fallback, "") }
     let input = std.text.from_utf8_lossy(data)
     if kind == "html" {
@@ -186,15 +204,16 @@ priv fn extract_folder_doc(path: str, rel: str, kind: str, names: Map<str, str>)
     (if t != "" { t } else { fallback }, normalize(input))
 }
 
-priv fn folder_previous(index: str) -> Map<str, (i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn folder_previous(index: str) -> Map<str, (i64, i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(index)?
     defer bsqlite.Database.close(move db)
-    let old = Map.new<str, (i64, i64)>()
-    for row in db.query("SELECT relpath,mtime,size FROM docs")?.rows {
+    let old = Map.new<str, (i64, i64, i64)>()
+    for row in db.query("SELECT relpath,mtime,size,changed FROM docs")?.rows {
         let .Some(rel) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
         let .Int(ns) = row.vals[1] else { fail bsqlite.Error.Corrupt }
         let .Int(size) = row.vals[2] else { fail bsqlite.Error.Corrupt }
-        old.insert(move rel, (ns, size))
+        let .Int(changed) = row.vals[3] else { fail bsqlite.Error.Corrupt }
+        old.insert(move rel, (ns, size, changed))
     }
     old
 }
@@ -207,11 +226,42 @@ priv fn folder_remove_doc(mut db: bsqlite.Database, rel: str) needs { std.sys.Fs
     let _ = db.exec_params("DELETE FROM docs WHERE relpath=?", key)?
 }
 
-priv fn folder_write_changes(target: str, existing: bool, root: str, changes: Map<str, FolderFile>, removed: Map<str, (i64, i64)>)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, bsqlite.Error } {
+priv fn folder_begin(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(id UNINDEXED,body,tokenize='trigram'); CREATE TABLE IF NOT EXISTS docs(id TEXT PRIMARY KEY,relpath TEXT UNIQUE,mtime INTEGER,title TEXT,kind TEXT,size INTEGER,changed INTEGER); BEGIN")?
+}
+
+priv fn folder_insert_doc(mut db: bsqlite.Database, rel: str, e: FolderFile, title: str, body: str)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let id = folder_id(rel)
+    let _ = db.exec_params("INSERT INTO docs(id,relpath,mtime,title,kind,size,changed) VALUES(?,?,?,?,?,?,?)",
+        [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(rel), .Int(e.mtime), bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.text(e.kind), .Int(e.size), .Int(e.changed)])?
+    if body != "" {
+        let _ = db.exec_params("INSERT INTO pages(rowid,id,body) VALUES(?,?,?)",
+            [.Int(db.last_insert_rowid()), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(body)])?
+    }
+}
+
+priv fn folder_write_changes(target: str, existing: bool, root: str, changes: Map<str, FolderFile>, removed: Map<str, (i64, i64, i64)>)
+    needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError, bsqlite.Error } {
     let db = bsqlite.Database.open_rw(target)?
     defer bsqlite.Database.close(move db)
-    let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(id UNINDEXED,body,tokenize='trigram'); CREATE TABLE IF NOT EXISTS docs(id TEXT PRIMARY KEY,relpath TEXT UNIQUE,mtime INTEGER,title TEXT,kind TEXT,size INTEGER); BEGIN")?
+    folder_fill(mut db, existing, root, changes, removed, false)?
+}
+
+priv fn memory_index(root: str) -> bsqlite.Database
+    needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError, bsqlite.Error } {
+    let docs = folder_scan(root, true)?
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    folder_fill(mut db, false, root, docs, Map.new<str, (i64, i64, i64)>(), true)?
+    move db
+}
+
+priv fn folder_fill(mut db: bsqlite.Database, existing: bool, root: str, changes: Map<str, FolderFile>,
+    removed: Map<str, (i64, i64, i64)>, memory: bool)
+    needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError, bsqlite.Error } {
+    let remaining: u64 = 33554432
+    folder_begin(mut db)?
     for rel in removed.keys_view() { folder_remove_doc(mut db, rel)? }
     let _ = db.exec("COMMIT; BEGIN")?
     let names = named_entities()
@@ -219,13 +269,22 @@ priv fn folder_write_changes(target: str, existing: bool, root: str, changes: Ma
     for rel in changes.keys_view() {
         let .Some(e) = changes.lookup(rel) else { fail bsqlite.Error.Corrupt }
         if existing { folder_remove_doc(mut db, rel)? }
-        let id = folder_id(rel)
-        let (title, body) = extract_folder_doc("$root/$rel", rel, e.kind, names)
-        let _ = db.exec_params("INSERT INTO docs(id,relpath,mtime,title,kind,size) VALUES(?,?,?,?,?,?)",
-            [bsqlite.OwnedVal.text(id.clone()), bsqlite.OwnedVal.text(rel.clone()), .Int(e.mtime), bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.text(e.kind.clone()), .Int(e.size)])?
+        let path = regular_path(root, rel)?
+        if path == "" { fail check_error("file disappeared during indexing") }
+        let before = std.sys.Fs.stat(path)?
+        if before.modified.ns != e.mtime || before.changed.ns != e.changed || before.len.to_i64() != e.size {
+            fail check_error("file changed during indexing")
+        }
+        // The external PDF converter normally needs a private on-disk copy.
+        let (title, body) = if memory && e.kind == "pdf" { (clean_field(folder_basename(rel)), "") }
+            else { extract_folder_doc(path, rel, e.kind, names)? }
+        if memory {
+            if body.len() > remaining { fail check_error("in-memory index exceeds 32 MiB of extracted text") }
+            remaining -= body.len()
+        }
+        if std.sys.Fs.stat(path)? != before { fail check_error("file changed during indexing") }
+        folder_insert_doc(mut db, rel, e, title, body)?
         if body != "" {
-            let _ = db.exec_params("INSERT INTO pages(rowid,id,body) VALUES(?,?,?)",
-                [.Int(db.last_insert_rowid()), bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(body.clone())])?
             bytes += body.len()
             if bytes >= 4194304 { let _ = db.exec("COMMIT; BEGIN")?; bytes = 0 }
         }
@@ -233,49 +292,51 @@ priv fn folder_write_changes(target: str, existing: bool, root: str, changes: Ma
     let _ = db.exec("COMMIT")?
 }
 
-priv fn folder_refresh_locked(root: str, dir: str, notify: bool) -> FolderStats needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+priv fn folder_refresh_locked(root: str, dir: str, notify: bool) -> FolderStats needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
     let index = "$dir/text.sqlite3"
     let existing = std.sys.Fs.exists(index)?
-    if existing && !(std.sys.Fs.stat(index)?.kind is .File) { fail std.sys.io(.Invalid, index) }
+    if existing { private_file(index)?; published_index(index)? }
     let (use_existing, old) = if existing {
-        match (try folder_previous(index)) { .Ok(m) => (true, m), .Err { .. } => (false, Map.new<str, (i64, i64)>()) }
-    } else { (false, Map.new<str, (i64, i64)>()) }
-    let scanned = folder_scan(root)
+        match (try folder_previous(index)) { .Ok(m) => (true, m), .Err { .. } => (false, Map.new<str, (i64, i64, i64)>()) }
+    } else { (false, Map.new<str, (i64, i64, i64)>()) }
+    let scanned = folder_scan(root, false)?
     let changes = Map.new<str, FolderFile>()
     for rel in scanned.keys_view() {
         let .Some(e) = scanned.lookup(rel) else { continue }
-        if old.remove(rel) != .Some((e.mtime, e.size)) { changes.insert(rel.clone(), FolderFile { mtime: e.mtime, size: e.size, kind: e.kind.clone() }) }
+        if old.remove(rel) != .Some((e.mtime, e.size, e.changed)) { changes.insert(rel.clone(), e) }
     }
     let updated = changes.len()
     let removed = old.len()
     if use_existing && updated + removed == 0 { return FolderStats { total: scanned.len(), updated: 0, removed: 0 } }
     if notify {
         let total = scanned.len()
-        std.sys.Stdio.eprintln(if !use_existing { "cautio: indexing $total file(s) in $root..." } else { "cautio: updating index for $root (+$updated/-$removed)..." })
+        std.sys.Stdio.eprintln(if !use_existing { "cautio: indexing $total file(s) in ${clean_field(root)}..." } else { "cautio: updating index for ${clean_field(root)} (+$updated/-$removed)..." })
     }
     let tmp = std.r#test.TempDir.new_in(dir, "cautio")?
     defer std.r#test.TempDir.close_quiet(move tmp)
+    private_dir(std.r#test.TempDir.path(tmp))?
     let target = "${std.r#test.TempDir.path(tmp)}/text.sqlite3"
     if use_existing { let _ = std.sys.Fs.copy_file(index, target)? }
     folder_write_changes(target, use_existing, root, changes, old)?
     let fd = std.sys.Fs.open(target, .ReadWriteNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.set_file_mode(fd, 384u32)?
+    private_file(target)?
     std.sys.Fs.rename(target, index)?
     FolderStats { total: scanned.len(), updated, removed }
 }
 
-priv fn folder_refresh(root: str, notify: bool) -> FolderStats needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+priv fn folder_refresh(root: str, notify: bool) -> FolderStats needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
     let resolved = std.sys.Fs.resolve(root)?
     if !(std.sys.Fs.stat(resolved)?.kind is .Dir) { fail std.sys.io(.NotDir, resolved) }
-    std.sys.Fs.make_dir_all(cache_base())?
-    let dir = folder_cache_dir(resolved)
+    std.sys.Fs.make_dir_all(cache_base()?)?
+    let dir = folder_cache_dir(resolved)?
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448u32)? }
-    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail std.sys.io(.NotDir, dir) }
+    private_dir(dir)?
     std.sys.Fs.with_lock("$dir/build.lock", .ExclusiveNonBlocking, || { folder_refresh_locked(resolved, dir, notify)? })?
 }
 
-priv fn folder_ensure_ready(root: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+priv fn folder_ensure_ready(root: str) needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
     // Preserve the old generation on disk, but never present it as a successful refresh.
     let _ = folder_refresh(root, true)?
 }
@@ -286,6 +347,10 @@ priv fn folder_search_at_spec(index: str, spec: QuerySpec) -> str needs { std.sy
     let db = bsqlite.Database.open(index)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
+    folder_search_db(mut db, spec)?
+}
+
+priv fn folder_search_db(mut db: bsqlite.Database, spec: QuerySpec) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let ids = Set.new<str>()
     match spec {
         QuerySpec.Literal { raw, .. } => {
@@ -307,6 +372,7 @@ priv fn folder_search_at_spec(index: str, spec: QuerySpec) -> str needs { std.sy
         _ => regex.Scratch.new(),
     }
     let out = std.text.Builder.new()
+    let remaining: u64 = 67108864
     for row in db.query("SELECT id,relpath,mtime,title,kind FROM docs ORDER BY mtime DESC")?.rows {
         let .Some(id) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
         let .Some(rel) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
@@ -322,7 +388,10 @@ priv fn folder_search_at_spec(index: str, spec: QuerySpec) -> str needs { std.sy
             QuerySpec.Invalid { .. } => false,
         }
         if !keep { continue }
-        out.push_str("${clean_field(id)}\t$mtime\t${if title == "" { clean_field(rel) } else { clean_field(title) }}\t${clean_field(rel)}\n")
+        let line = "${clean_field(id)}\t$mtime\t${if title == "" { clean_field(rel) } else { clean_field(title) }}\t${clean_field(rel)}\n"
+        if line.len() > remaining { fail bsqlite.Error.ResourceLimit }
+        remaining -= line.len()
+        out.push_str(line)
     }
     std.text.Builder.finish(move out)
 }
@@ -331,33 +400,38 @@ priv fn folder_search_at(index: str, query: str) -> str needs { std.sys.Fs } fai
     folder_search_at_spec(index, compile_query(query, false))?
 }
 
-priv fn folder_search_spec(root: str, spec: QuerySpec) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+priv fn folder_search_spec(root: str, spec: QuerySpec) -> str needs { std.sys.Fs, DarwinAccess, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
     let pause: u64 = 4000000
     loop {
-        try { return folder_search_at_spec(folder_index_path(root), spec)? } catch {
+        try { return folder_search_at_spec(folder_index_path(root)?, spec)? } catch {
             bsqlite.Error.Busy => { retry_read(pause)?; pause *= 2 },
             e => fail e,
         }
     }
 }
 
-priv fn folder_search(root: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
-    folder_search_spec(root, compile_query(query, false))?
-}
-
 priv fn human_size(bytes: i64) -> str {
     if bytes < 1024 { return "$bytes B" }
     if bytes < 1048576 { return "${bytes / 1024} KiB" }
-    let mb10 = (bytes * 10) / 1048576
+    let mb10 = (bytes / 1048576) * 10 + (bytes % 1048576) * 10 / 1048576
     "${mb10 / 10}.${mb10 % 10} MiB"
 }
 
-priv fn folder_preview_at_spec(root: str, index: str, id: str, spec: QuerySpec) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+@derive(Copy)
+priv enum PreviewTarget { Command, Picker }
+
+priv fn folder_preview_at_spec(root: str, index: str, id: str, spec: QuerySpec, target: PreviewTarget) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     if id.len() != 32 { return "No document selected\n" }
     if !std.sys.Fs.exists(index)? { return "No folder index found\n" }
     let db = bsqlite.Database.open(index)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
+    folder_preview_db(mut db, root, id, spec, false, target)?
+}
+
+priv fn folder_preview_db(mut db: bsqlite.Database, root: str, id: str, spec: QuerySpec, memory: bool, target: PreviewTarget) -> str
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    if id.len() != 32 { return "No document selected\n" }
     let meta = db.query_params("SELECT rowid,relpath,title,kind,size FROM docs WHERE id=?", [bsqlite.OwnedVal.text(id)])?
     if meta.is_empty() { return "Document no longer exists in index\n" }
     let v = meta.rows[0].vals
@@ -377,26 +451,23 @@ priv fn folder_preview_at_spec(root: str, index: str, id: str, spec: QuerySpec) 
             if body_rows.is_empty() { "" } else { clean_field(body_rows.rows[0].vals[0].as_str().unwrap_or("")) }
         }
     }
-    let body = if ex != "" { ex } else if kind == "pdf" { "(No extracted PDF text. Install pdftotext from Poppler to search PDF bodies.)" } else { "(No indexed body text)" }
+    let body = if ex != "" { ex } else if memory && kind == "pdf" { "(PDF bodies are skipped in memory-only mode.)" } else if kind == "pdf" { "(No extracted PDF text. Install pdftotext from Poppler to search PDF bodies.)" } else { "(No indexed body text)" }
+    if target is .Picker {
+        let size = human_size(v[4].as_i64().unwrap_or(0))
+        let detail = if title == rel { "Size: $size" } else { "Path: $rel ($size)" }
+        return "$title\n$detail\n\n$body\n"
+    }
     "$title\nLocal file: ${clean_field("$root/$rel")}\nPath: $rel\nType: $kind (${human_size(v[4].as_i64().unwrap_or(0))})\n\nIndexed text excerpt:\n$body\n"
 }
 
-priv fn folder_preview_at(root: str, index: str, id: str, query: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
-    folder_preview_at_spec(root, index, id, compile_query(query, false))?
-}
-
-priv fn folder_preview_text_spec(root: str, id: str, spec: QuerySpec) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+priv fn folder_preview_text_spec(root: str, id: str, spec: QuerySpec, target: PreviewTarget) -> str needs { std.sys.Fs, DarwinAccess, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
     let pause: u64 = 4000000
     loop {
-        try { return folder_preview_at_spec(root, folder_index_path(root), id, spec)? } catch {
+        try { return folder_preview_at_spec(root, folder_index_path(root)?, id, spec, target)? } catch {
             bsqlite.Error.Busy => { retry_read(pause)?; pause *= 2 },
             e => fail e,
         }
     }
-}
-
-priv fn folder_preview_text(root: str, id: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
-    folder_preview_text_spec(root, id, compile_query(query, false))?
 }
 
 priv fn file_url(path: str) -> str {
@@ -416,18 +487,27 @@ priv fn file_url(path: str) -> str {
     std.text.Builder.finish(move out)
 }
 
-priv fn folder_locate_url(root: str, id: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
-    let index = folder_index_path(root)
+priv fn folder_locate_url(root: str, row: PickerRow) -> str needs { std.sys.Fs, DarwinAccess, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    let index = folder_index_path(root)?
     if !std.sys.Fs.exists(index)? { return "" }
     let db = bsqlite.Database.open(index)?
     defer bsqlite.Database.close(move db)
-    let meta = db.query_params("SELECT relpath FROM docs WHERE id=?", [bsqlite.OwnedVal.text(id)])?
-    if meta.is_empty() { return "" }
-    let .Some(rel) = meta.rows[0].vals[0].as_str() else { fail bsqlite.Error.Corrupt }
-    let res = std.sys.Fs.resolve("$root/$rel")?
-    let pref = if root == "/" { "/" } else { "$root/" }
-    if !res.starts_with(pref) { fail bsqlite.Error.Corrupt }
-    file_url(res)
+    folder_locate_db(mut db, root, row)?
+}
+
+priv fn folder_locate_db(mut db: bsqlite.Database, root: str, row: PickerRow) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let meta = db.query_params("SELECT relpath,mtime,size,changed FROM docs WHERE id=?", [bsqlite.OwnedVal.text(row.id)])?
+    if meta.len() != 1 { return "" }
+    let fields = meta.rows[0].vals
+    let .Some(rel) = fields[0].as_str() else { fail bsqlite.Error.Corrupt }
+    if folder_id(rel) != row.id || clean_field(rel) != row.url || doc_kind(rel) == "" { return "" }
+    let path = regular_path(root, rel)?
+    if path == "" { return "" }
+    let st = std.sys.Fs.stat(path)?
+    if row.stamp != "${st.modified.ns}" || fields[1].as_i64() != .Some(st.modified.ns) ||
+        fields[2].as_i64() != .Some(st.len.to_i64()) || fields[3].as_i64() != .Some(st.changed.ns) { return "" }
+    file_url(path)
 }
 
 test "cautio: folder title extraction, file url encoding, and incremental folder index" {
@@ -437,7 +517,7 @@ test "cautio: folder title extraction, file url encoding, and incremental folder
     assert extract_md_title("\n# Storage Notes\n\nBody text") == "Storage Notes"
     assert folder_id("sub/doc.pdf").len() == 32
 
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { DarwinAccess, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         let tmp = std.r#test.TempDir.with_prefix("cautio-folder")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let base = std.r#test.TempDir.path(tmp)
@@ -456,8 +536,12 @@ test "cautio: folder title extraction, file url encoding, and incremental folder
         assert folder_search_at(idx, "regional")?.contains("Saved Article")
         assert folder_search_at(idx, "alidade")?.contains("Constellation Notes")
         assert folder_search_at(idx, "noise")? == "" && folder_search_at(idx, "secret")? == ""
-        let prev = folder_preview_at(resolved, idx, folder_id("page.html"), "storage")?
+        let prev = folder_preview_at_spec(resolved, idx, folder_id("page.html"), compile_query("storage", false), .Command)?
+        assert prev.contains("Local file: $resolved/page.html") && prev.contains("Path: page.html")
         assert prev.contains("Saved Article") && prev.contains("Regional storage usage.")
+        let compact = folder_preview_at_spec(resolved, idx, folder_id("sub/notes with space.md"), compile_query("Alidade", false), .Picker)?
+        assert compact.contains("Path: sub/notes with space.md") && compact.contains("Alidade")
+        assert !compact.contains(resolved) && !compact.contains("Indexed text excerpt:")
         let s2 = folder_refresh_locked(resolved, cache, false)?
         assert s2.total == 2 && s2.updated == 0 && s2.removed == 0
         // A copy can preserve mtime while changing length. Simulate the cached length mismatch.
@@ -472,5 +556,22 @@ test "cautio: folder title extraction, file url encoding, and incremental folder
         let s3 = folder_refresh_locked(resolved, cache, false)?
         assert s3.total == 1 && s3.updated == 0 && s3.removed == 1
         assert folder_search_at(idx, "regional")? == ""
+    }
+}
+
+test "folder scan: sibling depths stay independent and hidden entries are ignored" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let scratch = std.r#test.TempDir.with_prefix("cautio-folders")?
+        defer std.r#test.TempDir.close_quiet(move scratch)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(scratch))?
+        std.sys.Fs.make_dir_all("$base/docs/first/child")?
+        std.sys.Fs.make_dir_all("$base/docs/second")?
+        std.sys.Fs.make_dir_all("$base/docs/.hidden")?
+        std.sys.write_text("$base/docs/first/child/one.txt", "one")?
+        std.sys.write_text("$base/docs/second/two.md", "two")?
+        std.sys.write_text("$base/docs/.hidden/no.txt", "hidden")?
+        let found = folder_scan("$base/docs", true)?
+        assert found.len() == 2
+        assert found.contains("first/child/one.txt") && found.contains("second/two.md")
     }
 }

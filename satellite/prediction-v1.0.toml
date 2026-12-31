@@ -1,0 +1,34 @@
+# Template format. Counts are segment hits. Each hit is checked in Blood
+# against its complete row, including the path, document ID and sort order.
+[run]
+status = 0
+seconds = { min = 0, max = 240 }
+
+[steps.search]
+exit = 0
+seconds = { min = 0, max = 210 }
+
+[files."summary.txt"]
+segments = 128
+records = 16384
+bytes = 1141045
+fnv64 = "7d7e44f11c8ce086"
+marker = 1
+marker_file = "seg-0073.txt"
+common = 128
+regex_marker = 1
+regex_marker_file = "seg-0073.txt"
+regex_miss = 0
+updated = "seg-0073.txt"
+appended = 1
+appended_file = "seg-0073.txt"
+replacement = 1
+replacement_file = "seg-0073.txt"
+stale = 0
+integrity = "ok"
+result = "pass"
+elapsed_ms = { min = 0, max = 210000 }
+user_us = { min = 0, max = 180000000 }
+system_us = { min = 0, max = 180000000 }
+max_rss_kib = { min = 1, max = 131072 }
+wasm_bytes = { min = 1, max = 134217728 }

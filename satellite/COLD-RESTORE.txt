@@ -1,0 +1,33 @@
+Cold recovery exercise for an independent reader
+
+This kit contains only artificial calibration data. None of the three copies
+is complete. Use an offline computer, a fresh private directory and a new
+destination name. Verify the ZIP digest against a reference you received
+separately before using any program in the kit. Also obtain the independent
+SHA-256 of sample.manifest. Do not take either digest from the damaged media.
+
+Use Blood 0.0.22 on Linux or macOS. No other packages are required.
+In the unpacked directory set PIN to the trusted manifest SHA-256 and run
+
+  blood check
+  blood test
+  blood build -o restore
+  ./restore recover sample.manifest "$PIN" recovered.bin a.bin b.bin c.bin
+  ./restore verify-image sample.manifest "$PIN" recovered.bin
+
+If either command fails, report the failure. Never fill gaps with guessed
+bytes. The filesystem must support hard links and directory synchronization.
+After interruption use a new destination name and recheck any previous output.
+
+For a separate implementation, read the manifest as ASCII with LF endings.
+The first line consists of cautio-v1, a decimal length and a whole-image
+SHA-256 in lowercase hexadecimal, separated by single spaces. Each following
+line gives the SHA-256 for the next 1,048,576 bytes in order. The last block
+may be shorter. Never pad it. Work at the same offset in every copy. Discard
+short or mismatched reads. Accept only after verifying the exact total length
+and whole-file digest against the independently authenticated manifest.
+
+Report the length and digest, the first eight bytes, the final three bytes,
+the copy used for each block, elapsed time and any steps requiring help.
+Try a second recovery with c.bin omitted and a fresh output name. Record
+whether an incomplete result became visible. Keep the inputs unchanged.

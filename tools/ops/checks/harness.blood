@@ -1,0 +1,132 @@
+namespace ops
+// Run each suite with only its public command-line interface and a private home.
+priv fn harness(tmp:str,binary:str,upstream:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    mac()?
+    let diagnostic=upstream!=""
+    if diagnostic {
+        let tree="$upstream/asbflag"
+        pin("$tree/__init__.py","5605b47f48586c8045286bdb8f712d953e63b1aca5ce76fa7baa57e1f820f44a")?
+        pin("$tree/standalone.py","cf0bbf772ecd35f1259321fa683d700af2993045e54681d8900d96a9b2dc4895")?
+        pin("$tree/util.py","35e408126a43126cae650ba9ac52b7c9d47e155086b1a93bd3c9f8158de3d365")?
+    }
+    copy(binary,"$tmp/cautio")?
+    perms("$tmp/cautio","700")?
+    let failed=Vec.new<str>()
+    let suites:Vec<str>=["mac","log","receipt","signer"]
+    if !diagnostic {suites.push("preflight"); suites.push("routing"); suites.push("evidence")}
+    for name in suites {
+        let d="$tmp/$name"
+        mkdir(d)?
+        for sub in ["home","tmp","cwd"] {mkdir("$d/$sub")?}
+        double_at("$d/ops")?
+        let cmd=command("$d/cwd","$d/ops",["$name-suite","$tmp/cautio"])
+        let vars:Vec<str>=["PATH=${env("PATH")}","HOME=$d/home","TMPDIR=$d/tmp","ASBFLAG_NO_FIRE=1","ASB_STATE=$d/state"]
+        for key in ["CAUTIO_OPENSSL","CAUTIO_C2PATOOL","CAUTIO_PDFTOTEXT"] {
+            if env(key)!="" {vars.push("$key=${env(key)}")}
+        }
+        cmd.env=.Some(move vars)
+        cmd.timeout_ns=600000000000
+        let result=try output(cmd,true)
+        if result is .Ok(log) {
+            if suite_complete(name,log) {std.sys.Stdio.write_out(log)?}
+            else {failed.push("$name incomplete or unexpected results")}
+        } else {failed.push("$name failed to run or returned failure")}
+        if diagnostic {
+            // Both receipt modes run receipt_checks, with a different issuer flag.
+            let source=if name=="signer" {"receipt"} else {name.clone()}
+            let src=read("tools/ops/checks/$source.blood")?.lower()
+            for pat in ["os.setxattr","os.getxattr","os.listxattr","/proc/","os.sendfile","\"/users/","\"../"] {
+                if src.contains(pat) {failed.push("$name local dependency $pat")}
+            }
+            for label in ["commpage","--no-fire","verify","slide","predict"] {
+                let found=src.contains(label) || (label=="verify" && (src.contains("reread") || src.contains("re-read"))) ||
+                    (label=="commpage" && (src.contains("comm_page") || src.contains("asb_target") || src.contains("fffffc000") || src.contains("0x320") || src.contains("0x330")))
+                if !found {failed.push("$name missing $label")}
+            }
+        }
+    }
+    need(failed.is_empty(),"${failed.len()} failed assertions\n${std.text.join(failed,"\n")}")?
+    emit("PASS isolated Cautio suites")?
+}
+
+// A successful child exit is necessary but cannot establish coverage by itself.
+// Keep this list independent of each child's dispatch and loop bounds.
+priv fn suite_lines(name:str)->Vec<str> {
+    if name=="mac" { return [
+        "PASS hardened runtime, 8 macOS file and helper scenarios including 13 PDF ACLs"
+    ] }
+    if name=="log" { return [
+        "PASS encrypted and public verification, links, ACLs, bad passphrases and pinned heads"
+    ] }
+    if name=="receipt" { return [
+        "PASS receipt binding, disclosure, revalidation and issuer=false"
+    ] }
+    if name=="signer" { return [
+        "PASS receipt binding, disclosure, revalidation and issuer=true"
+    ] }
+    if name=="preflight" { return [
+        "PASS preflight mac live state - changed and restored ACL",
+        "PASS preflight mac trace - reconstructed index and document manifest",
+        "PASS preflight mac prediction - same-size edit invalidated reviewed proposal",
+        "PASS preflight mac dry run - missing index left absent",
+        "PASS preflight log trace - independent CMS verification",
+        "PASS preflight log prediction - signed bytes matched and replay refused",
+        "PASS preflight log live state - stale HEAD refused and current HEAD accepted",
+        "PASS preflight log dry run - verification only without key or passphrase",
+        "PASS preflight receipt dry run - no helper invocation or output",
+        "PASS preflight receipt live state - latest fingerprint shown and stale pin refused",
+        "PASS preflight receipt prediction - publication followed data match",
+        "PASS preflight receipt trace - ES256 test key untrusted and edit detected",
+        "PASS preflight signer live state - signer permissions rechecked",
+        "PASS preflight signer dry run - signer stayed idle without log key",
+        "PASS preflight signer prediction - exactly one call after approved append",
+        "PASS preflight signer trace - saved ES384 signature verified and edit detected"
+    ] }
+    if name=="routing" { return [
+        "PASS routing target",
+        "PASS routing dispatch",
+        "PASS routing operands",
+        "PASS routing owner",
+        "PASS routing range",
+        "PASS routing binding",
+        "PASS routing coverage"
+    ] }
+    if name=="evidence" { return [
+        "PASS evidence guidance",
+        "PASS evidence observation",
+        "PASS evidence review",
+        "PASS evidence pairing",
+        "PASS evidence replay",
+        "PASS evidence anchors",
+        "PASS evidence disclosure",
+        "PASS evidence coverage",
+        "PASS evidence trust"
+    ] }
+    Vec.new<str>()
+}
+priv fn suite_complete(name:str,log:str)->bool {
+    let expected=suite_lines(name)
+    if expected.is_empty() || !log.ends_with("\n") {return false}
+    let remaining=Set.new<str>()
+    for label in expected {if !remaining.insert(label.clone()) {return false}}
+    for row in log.lines() {if !remaining.remove(row) {return false}}
+    remaining.is_empty()
+}
+test "harness requires exactly the expected results from each suite" {
+    for name in ["mac","log","receipt","signer","preflight","routing","evidence"] {
+        let labels=suite_lines(name)
+        let body=std.text.join(labels,"\n")
+        let log="$body\n"
+        assert suite_complete(name,log)
+        assert !suite_complete(name,"") && !suite_complete(name,body)
+        assert !suite_complete(name,"$log$log") && !suite_complete(name,"${log}PASS unknown\n")
+        for label in labels {
+            assert !suite_complete(name,log.replace("$label\n",""))
+            assert !suite_complete(name,log.replace(label,"PASS unrelated"))
+            assert !suite_complete(name,log.replace(label,"$label\n$label"))
+        }
+    }
+    assert !suite_complete("unknown","PASS unrelated\n")
+    let other=std.text.join(suite_lines("receipt"),"\n")
+    assert !suite_complete("signer","$other\n")
+}

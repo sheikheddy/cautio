@@ -1,0 +1,194 @@
+namespace ops
+// Each marker is synthetic. Look for bytes at any offset, plus common text
+// representations. Report one disclosure per sample even with overlapping hits.
+priv fn contains_marker(data:[u8],marker:str)->bool {
+    if marker.is_empty() {return false}
+    let hex=std.enc.hex_str(marker)
+    for token in [marker.clone(),hex.clone(),hex.upper(),std.enc.base64_str(marker,.Standard)] {
+        if std.bytes.find(data,0,data.len,token)<data.len {return true}
+    }
+    false
+}
+priv fn check_disclosure(control:[u8],sample:[u8],marker:str)->bool {
+    !sample.is_empty() && contains_marker(control,marker) && !contains_marker(sample,marker)
+}
+priv fn manifest_bytes(svg:str)->Vec<u8> fails {std.sys.IoError} {
+    let rows=svg.split("<c2pa:manifest>")
+    need(rows.len()==2,"missing or repeated embedded manifest")?
+    let payload=rows[1].split("</c2pa:manifest>")
+    need(payload.len()==2 && !payload[0].is_empty(),"incomplete embedded manifest")?
+    let .Ok(raw)=try std.enc.base64_decode_vec(payload[0],.Standard) else {fail reject("invalid embedded manifest")}
+    need(!raw.is_empty() && std.enc.base64_str(raw.view_of(),.Standard)==payload[0],"noncanonical embedded manifest")?
+    raw
+}
+test "disclosure checks require a visible control and nonempty observations" {
+    let marker="PrivateMarker17"
+    let safe_text="PrivateMarker18"
+    assert check_disclosure(marker,safe_text,marker)
+    assert !check_disclosure(safe_text,safe_text,marker) && !check_disclosure(marker,"",marker)
+    assert !check_disclosure(marker,marker,"")
+    for token in [marker.clone(),std.enc.hex_str(marker),std.enc.hex_str(marker).upper(),std.enc.base64_str(marker,.Standard)] {
+        let bytes=std.bytes.of_str("a$token$token")
+        bytes[0]=255
+        bytes.push(0)
+        assert !check_disclosure(marker,bytes,marker)
+    }
+    let wrapped="<c2pa:manifest>${std.enc.base64_str("x$marker!",.Standard)}</c2pa:manifest>"
+    assert !contains_marker(wrapped,marker) && contains_marker(manifest_bytes(wrapped)?,marker)
+    for bad in ["","<c2pa:manifest></c2pa:manifest>","<c2pa:manifest>YR==</c2pa:manifest>","$wrapped$wrapped"] {
+        assert (try manifest_bytes(bad)).is_err()
+    }
+}
+priv fn disclosure_checks(c:Case,svg:str,report:str) needs {std.sys.Fs,std.sys.Env,std.sys.Process} fails {std.sys.IoError} {
+    let manifest=cli(c,["check","--print-manifest"])?
+    let doc=read("${c.root}/private-name.txt")?
+    let body=manifest_bytes(svg)?
+    let preview=preview_check(c)?
+    let signed=signed_content(c,1)?
+    let cms=safe("${c.dir}/log/1.p7m",65536)?
+    let markers:Vec<str>=["private-name.txt","private content"]
+    let controls:Vec<str>=[move manifest,move doc]
+    let samples:Vec<str>=[svg.clone(),report.clone(),move preview,move signed]
+    for i in 0..markers.len() {
+        let marker=markers[i]
+        let control=controls[i]
+        for sample in samples {
+            need(check_disclosure(control,sample,marker),"missing control or private data in text")?
+        }
+        need(check_disclosure(control,body,marker) && check_disclosure(control,cms,marker),"missing control or private data in binary")?
+    }
+}
+priv fn reviewed_args(c:Case,file:str)->Vec<str> {["check","--append-reviewed","${c.dir}/log",file.clone()]}
+priv fn reviewed_checks(tmp:str,exe:str) needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let c=signed_case(tmp,"reviewed",exe)?
+    let d=c.dir
+    let _=init_log(c)?
+    let head=one("$d/trust","HEAD")?
+    let original=read(head)?
+    let start=std.sys.Clock.wall().ns/1000000
+    let proposal=preview_check(c)?
+    let doc=document(proposal)?
+    let observed=doc.field("observed_at_unix_ms")?.as_i64()?
+    let end=std.sys.Clock.wall().ns/1000000
+    need(start<=observed && observed<=end && observed>0,"observation outside run")?
+    let payload=field(doc,"next_payload_sha256")?
+    emit("PASS evidence observation")?
+    let path="$d/preview.json"
+    let record="$d/bad.json"
+    put(path,proposal)?
+    let ssl=executable("CAUTIO_OPENSSL","openssl")?
+    double_at("$d/verify-only")?
+    put("$d/fixture-only",ssl)?
+    c.env.insert("CAUTIO_OPENSSL","$d/verify-only")
+    expect_refusal(c,["check","--append-reviewed","$d/log"],"usage: cautio check")?
+    expect_refusal(c,reviewed_args(c,record),"blood failure:")?
+    for bad in ["","{}","$proposal$proposal",proposal.replace("$observed","0"),proposal.replace("$observed","${end+60000}"),
+        proposal.replace(payload,sha("wrong")),proposal.replace("true","false"),proposal.replace("{","{\"extra\":1,"),
+        proposal.replace("{","{\"sequence\":1,"),proposal.replace("\"sequence\":1","\"sequence\":\"1\"")] {
+        need(bad!=proposal,"ineffective review mutation")?
+        put(record,bad)?
+        expect_refusal(c,reviewed_args(c,record),"review")?
+    }
+    put(record,proposal)?
+    perms(record,"644")?
+    expect_refusal(c,reviewed_args(c,record),"private, single-link")?
+    perms(record,"600")?
+    hard(record,"$d/alias")?
+    expect_refusal(c,reviewed_args(c,record),"private, single-link")?
+    link(path,"$d/redirect")?
+    expect_refusal(c,reviewed_args(c,"$d/redirect"),"private, single-link")?
+    need(!exists("$d/unexpected")? && read(head)?==original && read(path)?==proposal && !exists("$d/log/2.p7m")?,"review failure reached signer")?
+    emit("PASS evidence review")?
+    let other=signed_case(tmp,"other",exe)?
+    let _=init_log(other)?
+    let second=preview_check(other)?
+    put("$d/other.json",second)?
+    expect_refusal(c,reviewed_args(c,"$d/other.json"),"saved review")?
+    expect_refusal(other,reviewed_args(other,path),"saved review")?
+    put("${c.root}/private-name.txt","private changed\n")?
+    let _=cli(c,["index"])?
+    expect_refusal(c,reviewed_args(c,path),"saved review")?
+    need(!exists("$d/unexpected")? && read(head)?==original && !exists("${other.dir}/log/2.p7m")?,"crossed review")?
+    emit("PASS evidence pairing")?
+    let current=preview_check(c)?
+    let fresh="$d/fresh.json"
+    put(fresh,current)?
+    c.env.insert("CAUTIO_OPENSSL",ssl)
+    let _=cli(c,reviewed_args(c,fresh))?
+    need(sha(signed_content(c,2)?)==field(document(current)?,"next_payload_sha256")?,"wrong bytes signed")?
+    let anchor=read(head)?
+    expect_refusal(c,reviewed_args(c,fresh),"saved review")?
+    need(!exists("$d/log/3.p7m")? && read(head)?==anchor && read(path)?==proposal && read(fresh)?==current,"review replay or altered record")?
+    emit("PASS evidence replay")?
+}
+priv fn report_refused(report:str,issuer:bool)->bool {
+    let accepted:Option<()>=try single_report(report,issuer)
+    accepted.is_none()
+}
+priv fn evidence_suite(tmp:str,exe:str) needs {std.sys.Process,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let help=sample(tmp,"usage",exe)?
+    let usage=cli(help,["--help"])?
+    need(usage==cli(help,["-h"])? && usage.contains("--preflight LOG") && usage.contains("--append-reviewed LOG REVIEW.json") &&
+        usage.contains("CAUTIO_EXPECT_PAYLOAD") && usage.contains("Never use a test receipt") && !exists(help.cache)?,"security guidance missing")?
+    emit("PASS evidence guidance")?
+    reviewed_checks(tmp,exe)?
+    let c=signed_case(tmp,"anchors",exe)?
+    let d=c.dir
+    let _=init_log(c)?
+    let ssl=executable("CAUTIO_OPENSSL","openssl")?
+    double_at("$d/verify-only")?
+    put("$d/fixture-only",ssl)?
+    for name in ["HEAD","signer.pem"] {
+        let pin=one("$d/trust",name)?
+        let saved=read(pin)?
+        put("$d/change-$name",sha(saved))?
+        c.env.insert("CAUTIO_OPENSSL","$d/verify-only")
+        expect_refusal(c,["check","--verify-data","$d/log"],"trusted checkpoint or signer changed")?
+        need(read(pin)?=="changed fixture\n","fixture did not run")?
+        put(pin,saved)?
+        remove("$d/change-$name")?
+        c.env.insert("CAUTIO_OPENSSL",ssl.clone())
+        let _=cli(c,["check","--verify-data","$d/log"])?
+    }
+    emit("PASS evidence anchors")?
+    let target="$d/test.svg"
+    let report=cli(c,issue(c,target))?
+    single_report(report,false)?
+    let svg=read(target)?
+    disclosure_checks(c,svg,report)?
+    emit("PASS evidence disclosure")?
+    double_at("$d/test-validator")?
+    put("$d/fixture-only",executable("CAUTIO_C2PATOOL","c2patool")?)?
+    put("$d/wrong-range","yes")?
+    c.env.insert("CAUTIO_C2PATOOL","$d/test-validator")
+    expect_refusal(c,issue(c,"$d/bad.svg"),"unexpected C2PA test receipt or validation result")?
+    need(exists("$d/report-changed")? && !exists("$d/bad.svg")? && read(target)?==svg,"wrong coverage published")?
+    emit("PASS evidence coverage")?
+    let manifests=document(report)?.field("manifests")?
+    let .Some(m)=manifests.next_elem()? else {fail reject("missing report")}
+    let sig=field(m.field("claim.v2")?,"signature")?
+    let failures=m.field("validationResults")?.field("failure")?
+    let .Some(reason)=failures.next_elem()? else {fail reject("missing expected failure")}
+    let raw=utf(reason.raw()?)?
+    let wrong=report.replace(raw,raw.replace(sig,"other"))
+    let trusted="{\"code\":\"signingCredential.trusted\",\"url\":${quote(sig)}}"
+    let conflict=report.replace("\"success\": [","\"success\": [$trusted,")
+    need(wrong!=report && conflict!=report && report_refused(wrong,false) && report_refused(conflict,false),"unbound or conflicting trust")?
+    let profile="$d/profile"
+    issuer_fixture(profile,ssl)?
+    c.env.insert("CAUTIO_TEST_RECEIPT_DIR",profile)
+    c.env.insert("CAUTIO_C2PATOOL",read("$d/fixture-only")?)
+    let issued=cli(c,issue(c,"$d/issuer.svg"))?
+    single_report(issued,true)?
+    let entries=document(issued)?.field("manifests")?
+    let .Some(entry)=entries.next_elem()? else {fail reject("missing issuer report")}
+    let rows=entry.field("validationResults")?.field("success")?
+    let all=utf(rows.raw()?)?
+    let keep=Vec.new<str>()
+    while rows.next_elem()? is .Some(row) {
+        if field(row,"code")?!="signingCredential.trusted" {keep.push(utf(row.raw()?)?)}
+    }
+    let incidental=issued.replace(all,"[${std.text.join(keep,",")}]").replace("\"manifests\":","\"note\":\"signingCredential.trusted\",\"manifests\":")
+    need(keep.len()==5 && incidental.contains("signingCredential.trusted") && report_refused(incidental,true),"incidental trust keyword accepted")?
+    emit("PASS evidence trust")?
+}

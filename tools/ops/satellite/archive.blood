@@ -1,0 +1,218 @@
+namespace ops
+priv fn word(b:[u8],i:u64)->u64 {
+    b[i].to_u64() | (b[i+1].to_u64()<<8) | (b[i+2].to_u64()<<16) | (b[i+3].to_u64()<<24)
+}
+priv fn elf(b:[u8]) fails { std.sys.IoError } {
+    need(b.len()>=52 && word(b,0)==0x464c457f && (word(b,4)&0xffffff)==0x010101 && word(b,16)==0x280002,"expected ARM ELF32")?
+    let start=word(b,28)
+    let flags=word(b,36)
+    let count=word(b,44)&65535
+    let entry=word(b,24)&0xfffffffe
+    need((flags&0x600)==0x400 && flags>>24==5 && start>=52 && word(b,40)>>16==32 && count>0 && count<=128 && start+32*count<=b.len(),"wrong ELF ABI")?
+    let stack=false
+    let code=false
+    let last=0u64
+    for i in 0..count {
+        let p=start+i*32
+        let tag=word(b,p)
+        let perm=word(b,p+24)
+        need(tag!=2 && tag!=3,"not static")?
+        if tag==0x6474e551 { need(!stack && perm==6,"stack permissions")?; stack=true }
+        if tag!=1 { continue }
+        let offset=word(b,p+4)
+        let addr=word(b,p+8)
+        let filesz=word(b,p+16)
+        let size=word(b,p+20)
+        let align=word(b,p+28)
+        need(size>0 && filesz<=size && offset+filesz<=b.len() && addr+size<=4294967296 &&
+          perm>=4 && perm<=6 && align>=4096 && (align&(align-1))==0 && offset%align==addr%align && addr>=last,"unsafe ELF segment")?
+        last=(addr+size+4095)/4096*4096
+        if perm==5 && entry>=addr && entry<addr+filesz { code=true }
+    }
+    need(code && stack,"no file-backed entry or missing stack protection")?
+}
+priv fn names()->Vec<str> { ["run","cautio-arm","README.txt","LICENSE","NOTICES.txt","SHA256SUMS"] }
+priv fn results()->Vec<str> { ["run-info.txt","summary.txt","stderr.txt"] }
+priv fn digits(s:str)->bool {
+    if s=="" { return false }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+priv fn valid_name(name:str)->bool {
+    let halves=name.split("_v")
+    if halves.len()!=2 || !halves[0].starts_with("exp") || halves[0].len()<7 || !digits(halves[0][3..halves[0].len()]) { return false }
+    let numbers=halves[1].split(".")
+    for n in numbers { if !digits(n) { return false } }
+    numbers.len()>=2
+}
+priv fn string_field(data:[u8])->str fails { std.sys.IoError } {
+    let n=0u64
+    while n<data.len() && data[n]!=0 { n+=1 }
+    for j in n..data.len() { need(data[j]==0,"hidden tar field")? }
+    utf(data[0..n])?
+}
+priv fn octal(data:[u8])->u64 fails { std.sys.IoError } {
+    let v=0u64
+    let ending=false
+    for x in data {
+        if x==0 || x==32 { if v!=0 || x==0 { ending=true }; continue }
+        need(!ending && x>='0' && x<='7',"bad tar number")?
+        v=v*8+x.to_u64()-48
+    }
+    v
+}
+priv fn mode(name:str)->u32 { if name=="run" || name=="cautio-arm" {493} else {420} }
+priv fn unpack(input:[u8],upload:bool)->Map<str,Vec<u8>> fails { std.sys.IoError } {
+    let limit=if upload {16000000u64} else {101000000u64}
+    let bytes=try { std.compress.gzip.decompress(input,limit)? } catch { _=>fail reject("oversize or corrupt gzip") }
+    let files=Map.new<str,Vec<u8>>()
+    let at=0u64
+    let total=0u64
+    let count=0u64
+    let common=""
+    let wanted=if upload { names() } else { results() }
+    while at+512<=bytes.len() && bytes[at]!=0 {
+        let h=bytes.view_of()[at..at+512]
+        let sum=0u64
+        for i in 0..512 { sum+=if i>=148 && i<156 { 32u64 } else { h[i].to_u64() } }
+        need(sum==octal(h[148..156])? && count<128,"invalid tar checksum or member count")?
+        count+=1
+        let name=string_field(h[0..100])?
+        let prefix=string_field(h[345..500])?
+        if prefix!="" { name="$prefix/$name" }
+        let size=octal(h[124..136])?
+        total+=size
+        let begin=at+512
+        at=begin+(size+511)/512*512
+        need(at<=bytes.len() && total<= (if upload { 14803392u64 } else { 100000000u64 }),"archive budget")?
+        let parts=name.split("/")
+        need(!name.starts_with("/") && !name.contains("\\") && !parts.contains(".."),"bad member path")?
+        if h[156]=='5' && size==0 && !upload { continue }
+        need(h[156]==0 || h[156]=='0',"special tar entry")?
+        let key=parts[parts.len()-1].clone()
+        if upload {
+            need(name==key && octal(h[100..108])?==mode(key).to_u64() && octal(h[108..116])?==1024 && octal(h[116..124])?==1024 &&
+                string_field(h[265..297])?=="exp" && string_field(h[297..329])?=="exp","bad package owner or path")?
+        } else {
+            if (key=="log" || key=="journal.log") && !parts.contains("chg") { continue }
+            need(parts.len()>=2 && parts[parts.len()-2]=="toGround" && size<=65536,"invalid result path")?
+            let dir=name[0..name.len()-key.len()].clone()
+            need(common=="" || common==dir,"mixed result directories")?
+            common=move dir
+        }
+        need(wanted.contains(key) && !files.contains(key),"duplicate or unexpected member")?
+        files.insert(move key,bytes.slice(begin,begin+size))
+    }
+    need(bytes.len()>=at+1024 && bytes.len()%512==0 && files.len()==wanted.len(),"truncated archive")?
+    for j in at..bytes.len() { need(bytes[j]==0,"trailing tar content")? }
+    files
+}
+priv fn content(files:Map<str,Vec<u8>>,key:str)->str fails { std.sys.IoError } {
+    let .Some(v)=files.get_view(key) else { fail reject("missing $key") }
+    utf(v.view_of())?
+}
+priv fn fingerprints(files:Map<str,Vec<u8>>,order:Vec<str>)->str fails { std.sys.IoError } {
+    let s=""
+    for name in order {
+        let .Some(v)=files.get_view(name) else { fail reject("missing $name") }
+        s.push("${sha(v.view_of())}  $name\n")
+    }
+    s
+}
+priv fn launcher_type(files:Map<str,Vec<u8>>)->str fails { std.sys.IoError } {
+    let .Some(raw)=files.get_view("run") else { fail reject("no launcher") }
+    if raw.len()>=4 && word(raw.view_of(),0)==0x464c457f {
+        elf(raw.view_of())?
+        return "expected_arm="
+    }
+    content(files,"run")?
+}
+// Recorded rehearsal IDs cannot acquire new bytes, even on an empty builder.
+// An operator's separately retained digest must also match when supplied.
+priv fn package_digest(name:str,actual:str,expected:str)->bool {
+    if expected!="" && actual!=expected { return false }
+    if name=="exp0000_v1.8" { return actual=="5d340501fd2976e7f11ffc04ec74e0b55b98848cab4877ba9cb51f2455cf694d" }
+    if name=="exp0000_v1.9" { return actual=="ae2f3400d9bd7c644e5fc036c4da0d42050f1ce8d07aa7ab182a8bbdb8d35663" }
+    if name=="exp0000_v1.6" { return actual=="74a8a0a2f1c1220b444c6f2f48f892881c99958f20a72572d209a42c53fb75e0" }
+    if name=="exp0000_v1.7" { return actual=="d1721d8bb92282912411cfacb4500b808b9597806eeb4159936c69a0d67fdd6f" }
+    true
+}
+test "recorded rehearsal IDs reject a changed archive even with new local checksums" {
+    let scan="74a8a0a2f1c1220b444c6f2f48f892881c99958f20a72572d209a42c53fb75e0"
+    let compare="d1721d8bb92282912411cfacb4500b808b9597806eeb4159936c69a0d67fdd6f"
+    let changed="d6d683d0a6ba5c4da70606e0a355af510876fbf446e703799221c075bbeb91d3"
+    assert package_digest("exp0000_v1.6",scan,"")
+    assert package_digest("exp0000_v1.7",compare,compare)
+    assert !package_digest("exp0000_v1.6",compare,compare)
+    assert !package_digest("exp0000_v1.7",changed,"")
+    assert !package_digest("exp0000_v1.7",changed,changed)
+    assert !package_digest("exp0000_v1.7",compare,changed)
+    assert !package_digest("exp0000_v9.0",changed,compare)
+}
+priv fn package_data(name:str,data:Vec<u8>,expected:str)->Map<str,Vec<u8>> fails { std.sys.IoError } {
+    need(valid_name(name) && package_digest(name,sha(data),expected),"wrong package ID or digest")?
+    let files=unpack(data,true)?
+    let .Some(binary)=files.get_view("cautio-arm") else { fail reject("missing executable") }
+    elf(binary.view_of())?
+    let launcher=launcher_type(files)?
+    if launcher=="expected_arm=" {
+        let .Some(raw)=files.get_view("run") else { fail reject("missing launcher") }
+        let marker=std.bytes.of_str("expected_arm='${sha(binary.view_of())}'")
+        let seen=0u64
+        for i in 0..raw.len() {
+            if raw.view_of()[i]=='e' && i+marker.len()<=raw.len() && raw.view_of()[i..i+marker.len()]==marker.view_of() { seen+=1 }
+        }
+        need(seen==1,"wrong compiled executable pin")?
+    } else {
+    need(launcher.starts_with("#!/bin/sh\n") && !launcher.contains("\r"),"invalid launcher")?
+    if launcher.contains("expected_arm=") {
+        need(launcher.split("expected_arm=").len()==2 && launcher.lines().contains("expected_arm='${sha(binary.view_of())}'"),"wrong executable")?
+    }
+    }
+    let note=content(files,"README.txt")?
+    need(!note.is_empty() && note.lines()[0].ends_with("| $name"),"wrong upload name")?
+    need(content(files,"SHA256SUMS")?==fingerprints(files,names().slice(0,5))?,"wrong package manifest")?
+    files
+}
+priv fn package_id(path:str)->str fails { std.sys.IoError } {
+    let parts=path.split("/")
+    let name=parts[parts.len()-1]
+    need(name.ends_with(".tar.gz"),"expected .tar.gz")?
+    name[0..name.len()-7].clone()
+}
+priv fn package_build(name:str,path:str,profile:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    need(valid_name(name) && (profile=="scan" || profile=="compare"),"expected name and profile")?
+    let files=Map.new<str,Vec<u8>>()
+    let arm=safe(path,14803392)?
+    elf(arm)?
+    let base=std.path.parent(path)??"."
+    files.insert("run",safe("$base/run",14803392)?)
+    files.insert("cautio-arm",move arm)
+    files.insert("LICENSE",std.sys.Fs.read("LICENSE")?)
+    let notices="WABT wasm2c runtime, Copyright 2018 WebAssembly Community Group participants\n"
+    for file in ["satellite/Apache-2.0.txt","satellite/MUSL-COPYRIGHT","pkg/LICENSE","pkg/UNICODE-LICENSE.txt","pkg/THIRD-PARTY-NOTICES.md"] {
+        notices.push("\n")
+        notices.push(read(file)?)
+    }
+    files.insert("NOTICES.txt",std.bytes.of_str(notices))
+    let template=if profile=="scan" { "satellite/README-scan.txt.in" } else { "satellite/README.txt.in" }
+    let status=if name.starts_with("exp0000_") { "LOCAL REHEARSAL ONLY. Unassigned experiment ID." } else { "Review candidate." }
+    let note=read(template)?.replace("@NAME@",name).replace("@STATUS@",status)
+    note.push(fingerprints(files,["run","cautio-arm","LICENSE","NOTICES.txt"])?)
+    files.insert("README.txt",std.bytes.of_str(note))
+    files.insert("SHA256SUMS",std.bytes.of_str(fingerprints(files,names().slice(0,5))?))
+    let writer=tar.Writer.new()
+    let raw=Vec.new<u8>()
+    for key in names() {
+        let .Some(v)=files.get_view(key) else { fail reject(key) }
+        let hdr=tar.Header { path:key.clone(),mode:mode(key),uid:1024,gid:1024,uname:"exp",gname:"exp",size:v.len() }
+        try { writer.write_entry(hdr,v.view_of(),mut raw)? } catch { _=>fail reject("tar encoding failed") }
+    }
+    try { writer.finish(mut raw)? } catch { _=>fail reject("tar terminator") }
+    let packed=std.compress.gzip.compress(raw)
+    let _=package_data(name,packed,"")?
+    std.sys.Fs.make_dir_all("satellite/dist")?
+    let dest="satellite/dist/$name.tar.gz"
+    if std.sys.Fs.exists(dest)? { need(safe(dest,25000000)?==packed,"increment package version")? }
+    else { publish_bytes(dest,packed)? }
+}

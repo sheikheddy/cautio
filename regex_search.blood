@@ -127,11 +127,10 @@ priv fn filter_valid_arms(arms: [str], ascii_only: bool, max_arms: u64) -> Vec<s
     if arms.len == 0 || arms.len > max_arms { return out }
     for arm in arms {
         if !lit_usable_for_fts(arm, ascii_only) { return Vec.new<str>() }
-        let dup = false
-        for prev in out {
-            if prev == arm { dup = true; break }
-        }
-        if !dup { out.push(arm.clone()) }
+        let duplicate = for prev in out {
+            if prev == arm { break true }
+        } else { false }
+        if !duplicate { out.push(arm.clone()) }
     }
     out
 }
@@ -445,10 +444,10 @@ test "regex: utf8-safe excerpt centering on match" {
 }
 
 test "regex: end-to-end ArchiveBox and folder search with prefilter and fallback scan" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+    provide { DarwinAccess, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         let tmp = std.r#test.TempDir.with_prefix("cautio-regex")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let base = std.r#test.TempDir.path(tmp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
 
         // 1. ArchiveBox end-to-end: metadata + tags + body index (prefilter & full-scan fallback).
         let ab = "$base/ab"
@@ -512,7 +511,17 @@ test "regex: end-to-end ArchiveBox and folder search with prefilter and fallback
         assert f1.contains("Alpha Note") && !f1.contains("b.txt")
         let f2 = folder_search_at(idx, "/\\b9912-\\d{2}\\b/")?
         assert !f2.contains("Alpha Note") && f2.contains("b.txt")
-        let fp = folder_preview_at_spec(resolved, idx, folder_id("a.md"), compile_query("stor\\w+", true))?
+        let fp = folder_preview_at_spec(resolved, idx, folder_id("a.md"), compile_query("stor\\w+", true), .Command)?
         assert fp.contains("storage report")
     }
+}
+
+test "prefilter: keep first occurrence of each usable arm and reject partial coverage" {
+    let items: Vec<str> = ["alpha", "beta", "alpha", "gamma", "beta"]
+    let unique = filter_valid_arms(items.view_of(), true, 5)
+    assert unique.len() == 3
+    assert unique[0] == "alpha" && unique[1] == "beta" && unique[2] == "gamma"
+    assert filter_valid_arms(items.view_of(), true, 4).is_empty()
+    let short: Vec<str> = ["alpha", "no"]
+    assert filter_valid_arms(short.view_of(), true, 5).is_empty()
 }

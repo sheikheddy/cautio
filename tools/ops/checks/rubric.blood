@@ -1,0 +1,78 @@
+namespace ops
+// C2PA conformance-public 66084773fac2fd236ca3aac125b7a69cb04f80f2.
+// Only the caller's upstream evaluator and exact reference files are eligible.
+priv fn pinned_copy(src:str,dest:str,digest:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw=safe(src,2097152)?
+    need(sha(raw)==digest,"wrong conformance-public revision $src")?
+    std.sys.Fs.write(dest,raw)?
+}
+priv fn count_traits(report:std.json.Cursor)->(u64,bool) fails {std.json.Bad} {
+    let list=report.field("true")?.field("validation")?
+    let seen=Set.new<str>()
+    let n=0u64
+    while list.next_elem()? is .Some(item) {
+        let _=seen.insert(field(item,"trait")?)
+        n+=1
+    }
+    let ok=n==31 && seen.len()==31
+    for key in ["false","warning"] {
+        let group=report.field(key)?
+        while group.next_field()? is .Some(f) {
+            let rows=f.value
+            if rows.next_elem()?.is_some() {ok=false}
+        }
+    }
+    (n,ok)
+}
+@derive(Copy)
+priv struct RubricTools { public:view str, interpreter:view str }
+priv fn score(tmp:str,asset:str,tools:RubricTools) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    let public=tools.public
+    let interpreter=tools.interpreter.to_owned()
+    let lists="$public/trust-list"
+    let rules="$public/asset-rubrics"
+    settings(tmp,anchors("manifest","$lists/C2PA-TRUST-LIST.pem","95df1be27ad4a45f498855baadd2050de1e3e0aa04ed2a23fc3ff79c60fa4ca3")?,
+        anchors("tsa","$lists/C2PA-TSA-TRUST-LIST.pem","619fc492f0784279d4b13894fadba0ff3c37b734e3d80e28e84774acd332b938")?)?
+    pinned_copy("$rules/c2pa_conformance_rubric_evaluator.py","$tmp/evaluator","537c45e88a603aeb08f8777cdc160bffc9fa6a3ef2a7f3f68c46137fbd7ee2d4")?
+    pinned_copy("$rules/asset-rubric-conformance0.2-spec2.4.yml","$tmp/rubric.yml","63e9dd777fbb9d1295efe086864c88475f8cae8d944ecb7b1ff21b718c4bade9")?
+    let data=inspect_svg(tmp,asset,[])?
+    let hash=sha(safe("$tmp/sample.svg",262144)?)
+    put("$tmp/receipt.crjson",data)?
+    need(interpreter.starts_with("/"),"absolute upstream runtime required")?
+    let cmd=command(tmp,interpreter,["-I","evaluator","rubric.yml","receipt.crjson","--spec-version","2.4"])
+    cmd.env=.Some(["HOME=$tmp","PATH=${env("PATH")}"])
+    cmd.timeout_ns=60000000000
+    let report=output(cmd,true)?
+    let (n,passed)=count_traits(document(report)?)?
+    let list=document(data)?.field("manifests")?
+    let .Some(m)=list.next_elem()? else {fail reject("missing manifest")}
+    let status=m.field("validationResults")?
+    let validation=quote(field(status,"validationTime")?)
+    let success=status.field("success")?
+    let failures=status.field("failure")?
+    let errors=Vec.new<str>()
+    let trusted=false
+    while success.next_elem()? is .Some(item) {
+        if field(item,"code")?=="signingCredential.trusted" {trusted=true}
+    }
+    while failures.next_elem()? is .Some(item) {errors.push(field(item,"code")?)}
+    trusted=trusted && errors.is_empty()
+    let bound=binding(m,trusted)?
+    let claim=m.field("claim.v2")?
+    let sig=m.field("signature")?
+    let info=claim.field("claim_generator_info")?
+    let candidate=passed && trusted && bound && field(sig,"algorithm")?=="es384" && field(sig.field("certificateInfo")?.field("subject")?,"CN")?=="Cautio" &&
+        field(info,"name")?=="Cautio" && field(info,"specVersion")?=="2.4" && field(claim,"dc:title")?=="Cautio archive checkpoint"
+    need(list.next_elem()?.is_none(),"multiple manifests")?
+    emit("{\"sha256\":\"$hash\",\"validationTime\":$validation,\"passedTraits\":$n,\"rubricPassed\":$passed,\"bindingVerified\":$bound,\"officialTrust\":$trusted,\"failures\":${std.json.encode(errors)},\"candidateChecksPassed\":$candidate,\"rubric\":$report}")?
+    need(candidate,"candidate did not pass all independent checks")?
+}
+test "rubric requires all 31 distinct traits without warnings or failures" {
+    let rows=Vec.new<str>()
+    for i in 0..31 {rows.push("{\"trait\":\"t$i\"}")}
+    let doc="{\"true\":{\"validation\":[${std.text.join(rows,",")}]},\"false\":{\"validation\":[]},\"warning\":{\"validation\":[]}}"
+    for t in [doc.clone(),doc.replace("t30","t15"),doc.replace("[]","[{}]")] {
+        let (n,pass)=count_traits(std.json.Cursor.new(t))?
+        assert n==31 && pass==(t==doc)
+    }
+}

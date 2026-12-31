@@ -1,0 +1,166 @@
+namespace ops
+priv fn state(d:str)->str needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let names=run(".","/usr/bin/find",[d.clone(),"-print"])?.lines()
+    names.sort()
+    let s=""
+    for p in names {
+        let st=std.sys.Fs.stat(p)?
+        s.push(run(".","/usr/bin/stat",["-f","%i %p %m %N",p.clone()])?)
+        if st.kind is .File {s.push(sha(std.sys.Fs.read(p)?))}
+    }
+    sha(s)
+}
+priv fn preview_check(c:Case)->str needs { std.sys.Process } fails { std.sys.IoError } { cli(c,["check","--preflight","${c.dir}/log"])? }
+// Only the observation time is allowed to change on a fresh read.
+priv fn same_preview(old:str,current:str)->bool fails {std.sys.IoError,std.json.Bad} {
+    let before=document(old)?.field("observed_at_unix_ms")?.as_i64()?
+    let after=document(current)?.field("observed_at_unix_ms")?.as_i64()?
+    before>0 && after>=before && old.replace("\"observed_at_unix_ms\":$before","\"observed_at_unix_ms\":$after")==current
+}
+// A missing tool, a crash or a different rejection cannot satisfy a negative control.
+priv fn expect_refusal(c:Case,move args:Vec<str>,reason:str) needs {std.sys.Process} fails {std.sys.IoError} {
+    let r=std.sys.run_bytes(invoke(c,move args),2097152)?
+    need(!r.truncated && !r.timed_out && r.status is .Code {code:1} && utf(r.stderr)?.contains("blood failure:") &&
+        r.stdout.len()==0 && utf(r.stderr)?.contains(reason),"expected refusal for $reason")?
+}
+priv fn signed_content(c:Case,n:u64)->str needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {std.sys.IoError} {
+    let cert=one("${c.dir}/trust","signer.pem")?
+    isolated(c.dir,executable("CAUTIO_OPENSSL","openssl")?,["cms","-verify","-cades","-binary","-inform","DER","-in","log/$n.p7m","-nointern",
+        "-certfile",cert.clone(),"-CAfile",cert.clone(),"-no-CApath","-no-CAstore","-purpose","any","-verify_retcode"],["HOME=${c.dir}"])?
+}
+priv fn preflight_suite(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    for kind in ["mac","log","receipt","signer"] {
+        let c=signed_case(tmp,kind,exe)?
+        let d=c.dir
+        let log="$d/log"
+        let dest="$d/published.svg"
+        let doc="${c.root}/private-name.txt"
+        let _=init_log(c)?
+        let first=file_digest("$log/1.p7m")?
+        let head=one("$d/trust","HEAD")?
+        let key=one("$d/trust","key.pem")?
+        let idx=one(c.cache,"text.sqlite3")?
+        let manifest=cli(c,["check","--print-manifest"])?
+        let old=preview_check(c)?
+        let report=document(old)?
+        let old_payload=field(report,"next_payload_sha256")?
+        need(report.field("data_matches")?.as_bool()? && field(report,"head_sha256")?==first && report.field("sequence")?.as_u64()?==1 &&
+            field(report,"current_manifest_sha256")?==sha(manifest) && field(report,"signed_manifest_sha256")?==sha(manifest) &&
+            field(report,"root_sha256")?==sha(c.root) && !old.contains(c.root) && !old.contains("private-name") && !old.contains("private content"),"preflight trace")?
+        if kind=="mac" {
+            acl(idx,"allow read")?
+            expect_refusal(c,["check","--preflight",log.clone()],"macOS")?
+            perms(idx,"-N")?
+            need(same_preview(old,preview_check(c)?)?,"restored permissions")?
+            emit("PASS preflight mac live state - changed and restored ACL")?
+            need(manifest=="cautio-v2 sha256 folder\n${file_digest(idx)?}  index\n${file_digest(doc)?}  \"private-name.txt\"\n","independent manifest mismatch")?
+            emit("PASS preflight mac trace - reconstructed index and document manifest")?
+        }
+        if kind=="log" {
+            let expected="cautio-log-v1\nroot-sha256 ${sha(c.root)}\nsequence 1\nprevious-sha256 genesis\nmanifest-sha256 ${sha(manifest)}\n"
+            need(signed_content(c,1)?==expected,"CMS payload")?
+            emit("PASS preflight log trace - independent CMS verification")?
+            double_at("$d/verify-only")?
+            put("$d/fixture-only",executable("CAUTIO_OPENSSL","openssl")?)?
+            c.env.insert("CAUTIO_OPENSSL","$d/verify-only")
+        }
+        if kind=="receipt" {
+            double_at("$d/test-validator")?
+            put("$d/fixture-only",executable("CAUTIO_C2PATOOL","c2patool")?)?
+            c.env.insert("CAUTIO_C2PATOOL","$d/test-validator")
+        }
+        if kind=="signer" {
+            issuer_fixture("$d/profile",executable("CAUTIO_OPENSSL","openssl")?)?
+            c.env.insert("CAUTIO_TEST_RECEIPT_DIR","$d/profile")
+            perms("$d/profile/sign","722")?
+            expect_refusal(c,issue(c,dest),"protected executable receipt signer")?
+            need(!exists(dest)? && !exists("$d/profile/calls")?,"unprotected signer used")?
+            perms("$d/profile/sign","700")?
+            emit("PASS preflight signer live state - signer permissions rechecked")?
+        }
+        let snapshot=state(d)?
+        need(same_preview(old,preview_check(c)?)? && snapshot==state(d)? && !exists(dest)? && !exists("$d/profile/calls")?,"preflight wrote state")?
+        if kind=="receipt" {
+            need(!exists("$d/invoked")?,"preview invoked receipt helper")?
+            c.env.insert("CAUTIO_C2PATOOL",read("$d/fixture-only")?)
+            emit("PASS preflight receipt dry run - no helper invocation or output")?
+        }
+        call(".","/usr/bin/touch",["-r",doc.clone(),"$d/stamp"])?
+        put(doc,"changed content\n")?
+        call(".","/usr/bin/touch",["-r","$d/stamp",doc.clone()])?
+        expect_refusal(c,["check","--preflight",log.clone()],"stale document")?
+        let _=cli(c,["index"])?
+        let current=sha(cli(c,["check","--print-manifest"])?)
+        let changed=preview_check(c)?
+        let next=document(changed)?
+        let payload=field(next,"next_payload_sha256")?
+        need(!next.field("data_matches")?.as_bool()? && payload!=old_payload && next.field("next_sequence")?.as_u64()?==2 &&
+            field(next,"head_sha256")?==first && field(next,"current_manifest_sha256")?==current &&
+            field(next,"signed_manifest_sha256")?==sha(manifest),"changed preview")?
+        if kind=="log" {
+            for bad in ["","short",utf(repeated(70,64))?] {
+                c.env.insert("CAUTIO_EXPECT_PAYLOAD",bad.clone())
+                expect_refusal(c,["check","--append",log.clone()],"CAUTIO_EXPECT_PAYLOAD")?
+            }
+        }
+        c.env.insert("CAUTIO_EXPECT_PAYLOAD",old_payload)
+        expect_refusal(c,["check","--append",log.clone()],"CAUTIO_EXPECT_PAYLOAD")?
+        expect_refusal(c,issue(c,dest),"data differs")?
+        need(read(head)?=="cautio-head-v1 1 $first\n" && !exists("$log/2.p7m")? && !exists(dest)? &&
+            !exists("$d/profile/calls")? && !exists("$d/unexpected")?,"unexpected publication or signing attempt")?
+        if kind=="mac" {emit("PASS preflight mac prediction - same-size edit invalidated reviewed proposal")?}
+        if kind=="log" {c.env.insert("CAUTIO_OPENSSL",read("$d/fixture-only")?)}
+        c.env.insert("CAUTIO_EXPECT_HEAD",first.clone())
+        c.env.insert("CAUTIO_EXPECT_PAYLOAD",payload.clone())
+        let _=cli(c,["check","--append",log.clone()])?
+        let second=file_digest("$log/2.p7m")?
+        let content=signed_content(c,2)?
+        let expected="cautio-log-v1\nroot-sha256 ${sha(c.root)}\nsequence 2\nprevious-sha256 $first\nmanifest-sha256 $current\n"
+        need(content==expected && sha(content)==payload && read(head)?=="cautio-head-v1 2 $second\n","predicted append")?
+        let _=c.env.remove("CAUTIO_EXPECT_HEAD")
+        expect_refusal(c,["check","--append",log.clone()],"CAUTIO_EXPECT_PAYLOAD")?
+        need(!exists("$log/3.p7m")?,"stale prediction accepted")?
+        if kind=="log" {emit("PASS preflight log prediction - signed bytes matched and replay refused")?}
+        let _=c.env.remove("CAUTIO_EXPECT_PAYLOAD")
+        c.env.insert("CAUTIO_EXPECT_HEAD",first.clone())
+        expect_refusal(c,["check","--preflight",log.clone()],"CAUTIO_EXPECT_HEAD")?
+        expect_refusal(c,issue(c,dest),"CAUTIO_EXPECT_HEAD")?
+        need(!exists(dest)? && !exists("$d/profile/calls")?,"stale head accepted")?
+        c.env.insert("CAUTIO_EXPECT_HEAD",second.clone())
+        remove(key)?
+        c.env.insert("CAUTIO_LOG_PASSPHRASE_FILE","must-never-be-read")
+        if kind=="log" {c.env.insert("CAUTIO_OPENSSL","$d/verify-only")}
+        let before=state(d)?
+        let now=preview_check(c)?
+        need(document(now)?.field("sequence")?.as_u64()?==2 && field(document(now)?,"head_sha256")?==second &&
+            field(document(now)?,"signed_manifest_sha256")?==current && document(now)?.field("data_matches")?.as_bool()?,"wrong checkpoint")?
+        let _=cli(c,["check","--verify-data",log.clone()])?
+        need(before==state(d)? && !exists("$d/profile/calls")?,"public verification changed state")?
+        if kind=="mac" {
+            remove(idx)?
+            let missing=state(d)?
+            expect_refusal(c,["check","--preflight",log.clone()],"no index")?
+            need(state(d)?==missing,"missing index was recreated")?
+            emit("PASS preflight mac dry run - missing index left absent")?
+        } else if kind=="log" {
+            emit("PASS preflight log live state - stale HEAD refused and current HEAD accepted")?
+            emit("PASS preflight log dry run - verification only without key or passphrase")?
+        } else {
+            if kind=="signer" {emit("PASS preflight signer dry run - signer stayed idle without log key")?}
+            single_report(cli(c,issue(c,dest))?,kind=="signer")?
+            let svg=read(dest)?
+            need(svg.contains(">$second</text>") && !svg.contains(first) && svg.contains("Entry 2</text>") &&
+                svg.contains("PUBLIC TEST KEY")==(kind=="receipt") && svg.contains("TEST ISSUER")==(kind=="signer"),"incorrect drawing")?
+            if kind=="signer" {
+                need(read("$d/profile/calls")?=="called\n","unexpected signer call count")?
+                emit("PASS preflight signer prediction - exactly one call after approved append")?
+            } else {
+                emit("PASS preflight receipt live state - latest fingerprint shown and stale pin refused")?
+                emit("PASS preflight receipt prediction - publication followed data match")?
+            }
+            verify_drawing(d,"published.svg",second,kind=="signer",executable("CAUTIO_C2PATOOL","c2patool")?)?
+            if kind=="signer" {emit("PASS preflight signer trace - saved ES384 signature verified and edit detected")?}
+            else {emit("PASS preflight receipt trace - ES256 test key untrusted and edit detected")?}
+        }
+    }
+}

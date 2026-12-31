@@ -1,0 +1,61 @@
+namespace ops
+@derive(Copy)
+priv struct TransferSource { source:view str, anchor:view str }
+priv fn transfer_trial(tmp:str,input:TransferSource,out:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    let source=input.source
+    let anchor=input.anchor
+    let table="$source/sample.manifest"
+    let release="$source/release"
+    let args:Vec<str>=["check-record",table.clone(),SAMPLE_PIN,release.clone(),"$source/boot.placeholder","$source/READ-FIRST.txt","$source/demo.record",anchor.to_owned()]
+    let _=record_reader(args)?
+    flight_tools()?
+    let dir=abs(tmp)?
+    link_arm(dir,"transfer",flight_ir(dir)?)?
+    let media="$dir/media"
+    mkdir(media)?
+    let data=calibration()
+    let src="$media/replica-1.bin"
+    let reader="$media/reader"
+    let digest=read("$source/demo.record")?.lines()[2].split(" ")[1].clone()
+    let _=record_reader(args)?
+    copy("$release/reader",reader)?
+    pin(reader,digest)?
+    copy("$tmp/inject","$media/inject")?
+    std.sys.Fs.write(src,data)?
+    tool(".","/bin/chmod",["755",media.clone(),reader.clone(),"$media/inject"])?
+    tool(".","/bin/chmod",["444",src.clone()])?
+    let runs=Vec.new<str>()
+    for label in ["control","closed_pipe","no_space","retry"] {
+        let n=if label=="closed_pipe" {65536u64} else if label=="no_space" {0u64} else {data.len()}
+        let complete=n==data.len()
+        let entry=if complete {"reader"} else {"inject"}
+        let cid="$dir/$label.cid"
+        let options:Vec<str>=["run","--rm","--pull=never","--cidfile",cid.clone(),"--platform","linux/arm/v7","--network","none","--read-only",
+            "--cap-drop","ALL","--security-opt","no-new-privileges","--memory","128m","--pids-limit","8","--cpus","1","--user","65534:65534",
+            "-e","QEMU_CPU=cortex-a9","-w","/media","-v","$media:/media:ro","--entrypoint","/media/$entry",ALPINE]
+        if label=="no_space" {options.push("full")}
+        let cmd=command(".","docker",move options)
+        cmd.timeout_ns=90000000000
+        let r=std.sys.run_bytes(cmd,data.len()+1)?
+        if r.timed_out && exists(cid)? {
+            let id=read(cid)?.trim()
+            if digest_text(id) {call(".","docker",["rm","-f",id.clone()])?}
+        }
+        let status=if complete {0i32} else {1i32}
+        need(!r.timed_out && !r.truncated && r.stderr.is_empty() && r.stdout==data.slice(0,n) &&
+            (if complete {r.status is .Code {code:0}} else {r.status is .Code {code:1}}),"unexpected $label capture ${r.stdout.len()} ${utf(r.stderr)?}")?
+        let part="$tmp/$label.capture"
+        let dest="$tmp/$label.verified"
+        std.sys.Fs.write(part,r.stdout)?
+        if (try verify_image(table,SAMPLE_PIN,part)).is_ok() {
+            let _=recover(table,SAMPLE_PIN,dest,[part.clone()])?
+            need(complete && safe(dest,n)?==data,"invalid publication")?
+        } else {need(!complete && !exists(dest)?,"incorrect receiver refusal")?}
+        need(safe(src,data.len())?==data,"source changed")?
+        runs.push("{\"case\":\"$label\",\"exit\":$status,\"bytes_captured\":$n,\"published\":$complete,\"capture_sha256\":\"${sha(r.stdout)}\"}")
+        emit("PASS $label exit $status, $n bytes, published $complete")?
+    }
+    let _=record_reader(args)?
+    let report="{\"scope\":\"Synthetic ARMv7 emulation. Pipe closure and write errors only.\",\"image\":\"$ALPINE\",\"demo_record_sha256\":\"$anchor\",\"runs\":[${std.text.join(runs,",")}]}\n"
+    publish_bytes(out,std.bytes.of_str(report))?
+}

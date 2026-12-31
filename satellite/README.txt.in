@@ -1,0 +1,37 @@
+Cautio on OPS-SAT PRETTY | @NAME@
+@STATUS@
+Require an independently trusted upload digest, protected input files and
+exp UID 1024. Check the operator's exit record and matching summary metrics.
+Contact: ali@abdur-raheem.com
+Source: https://github.com/sheikheddy/cautio (satellite/)
+
+Run ./run once, in the foreground, as exp from the unpacked home directory.
+No parameters, location, attitude, sensor input or specific orbit required.
+The launcher verifies the package then replaces itself with one single-threaded
+static Linux armv7 hard-float executable. SIGTERM stops the run. A missing
+final status or a nonzero exit is incomplete and must not be counted as a pass.
+
+Cautio creates 16,384 simulated SEPP temperature and GNSS records across
+128 segments. No values or thresholds refer to actual spacecraft settings.
+It compares a 500-byte tail, a reverse scan and an in-memory FTS5 lookup.
+The latter two must return identical whole lines across a segment boundary.
+The JSON reply in summary.txt is limited to 500 bytes, excluding metrics.
+The experiment also checks exact literal and regex hit lists,
+replaces segment 73, queries for new and stale markers and runs the database
+integrity check. Nothing is read from other collections. No network, device
+access, privileged operations, installs, external runtimes or background jobs.
+
+Plan for up to 240 seconds. Setup must finish within 30 s to launch. The
+executable has a 210 s wall alarm, 180 CPU seconds and 128 MiB address space
+limits. It can use one full core. The real duration needs FlatSat measurement.
+The package takes under 15 MB unpacked. The launcher uses BusyBox utilities
+sequentially. It replaces only the following files on repeat runs:
+  toGround/run-info.txt   UTC, host, user, SHA-256, cumulative row times and exit
+  toGround/summary.txt    synthetic event reply, checks, wall/CPU time, RSS
+  toGround/stderr.txt     expected empty
+Expected downlink under 4 KiB, hard limit 64 KiB per output. No warnings
+expected. Require records 9338-9344 in a 498-byte JSON array, no warning
+in the tail, marker and regex hits only in seg-0073.txt, 128
+common hits, zero regex misses returned, new and replacement markers in that
+same segment, zero stale hits, integrity=ok, result=pass and exit status 0.
+Individual file checksums follow. SHA256SUMS also covers this note.

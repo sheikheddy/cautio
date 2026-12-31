@@ -1,0 +1,112 @@
+namespace bench
+
+priv fn serial(tmp: str, cert: str) -> str needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
+    put("$tmp/serial.pem",cert)?
+    let s = tool(tmp,"openssl",["x509","-in","serial.pem","-noout","-serial"])?.trim()
+    check(s.starts_with("serial="),"invalid certificate")?
+    let b = std.bytes.Bytes.new()
+    for i in 7..s.len() { b.push_byte(std.text.ascii_lower(s.byte(i))) }
+    text(b)?
+}
+priv fn validate(tmp: str, data: str, manifest: Vec<u8>, certs: str, meta: str) -> str
+    needs { std.sys.Fs,std.sys.Process } fails { std.json.Bad,std.sys.IoError } {
+    let raw = inspect(tmp,data,manifest)?
+    let reports = parse(raw)?.field("manifests")?
+    let m = reports.index(0)?
+    let results = m.field("validationResults")?
+    let success = results.field("success")?
+    let failure = results.field("failure")?
+    check(failure.next_elem()?.is_none(),"C2PA verification failure")?
+    let ok = Set.new<str>()
+    while success.next_elem()? is .Some(item) { let _ = ok.insert(get(item,"code")?) }
+    for code in ["claimSignature.validated","claimSignature.insideValidity","signingCredential.trusted",
+                 "assertion.dataHash.match","cawg.x509.credential.trusted","cawg.x509.signature.validated","cawg.identity.well-formed"] {
+        check(ok.contains(code),"missing $code")?
+    }
+    let asserts = m.field("assertions")?
+    let identity = asserts.field("cawg.identity")?
+    let payload = identity.field("signer_payload")?
+    let refs = payload.field("referenced_assertions")?
+    let urls = Vec.new<str>()
+    while refs.next_elem()? is .Some(r) { urls.push(get(r,"url")?) }
+    check(get(payload,"sig_type")?=="cawg.x509.cose" && urls.len()==2 && urls.contains("self#jumbf=c2pa.assertions/org.cautio.stream")
+          && urls.contains("self#jumbf=c2pa.assertions/c2pa.hash.data"),"incomplete CAWG coverage")?
+    let hash = asserts.field("c2pa.hash.data")?
+    let expected = std.enc.base64_str(std.crypto.sha256(data),.Standard)
+    check(get(hash,"alg")?=="sha256" && get(hash,"hash")?=="b64'$expected'" && hash.get_field("exclusions")?.is_none(),"partial asset hash")?
+    for role in ["manifest","cawg"] {
+        let signature = if role=="manifest" { m.field("signature")? } else { identity.field("signature")? }
+        let id = get(signature.field("certificateInfo")?,"serialNumber")?
+        let wanted = serial(tmp,get(parse(certs)?,role)?)?
+        check(get(signature,"algorithm")?=="es384" && (id==wanted || "0$id"==wanted || id=="0$wanted"),"wrong signer")?
+    }
+    let assertion = asserts.field("org.cautio.stream")?
+    check(num(assertion,"received_ns")?>0 && canonical(assertion,"received_ns",0)?==canon(meta)?,"wrong checkpoint")?
+    raw
+}
+
+priv fn bounded(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    check(st.kind is .File && st.nlink==1 && st.len>0 && st.len<=limit,"unsafe file $path")?
+    let data = std.sys.Fs.read_exact_at(fd,0,st.len)?
+    check(st==std.sys.Fs.stat_fd(fd)? && st==std.sys.Fs.stat(path)?,"changed file $path")?
+    data
+}
+priv fn snapshot(dir: str) -> Map<str,Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = std.sys.Fs.stat(dir)?
+    check(start.kind is .Dir,"expected capture directory")?
+    let files = Map.new<str,Vec<u8>>()
+    let members = std.sys.Fs.list_lossless(dir)?
+    check(members.invalid.is_empty() && members.entries.len()<=14,"invalid capture entries")?
+    for entry in members.entries {
+        let name = entry.name
+        let cap = if name=="events.jsonl" { 540672u64 } else if name=="public.json" { 8192u64 } else { 65536u64 }
+        files.insert(name.clone(),bounded("$dir/$name",cap)?)
+    }
+    check(start==std.sys.Fs.stat(dir)?,"changed capture")?
+    files
+}
+priv fn take(mut files: Map<str,Vec<u8>>, name: str) -> Vec<u8> fails { std.sys.IoError } {
+    let .Some(v) = files.remove(name) else { fail bad("missing $name") }
+    v
+}
+priv fn verify(tmp: str, dir: str, pin: str, partial: bool) -> Chain
+    needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad } {
+    let files = snapshot(dir)?
+    let public = text(take(mut files,"public.json")?)?
+    check(sha(public)==pin,"wrong capture pin")?
+    let trust = parse(public)?
+    let run_id = get(trust,"run")?
+    let certs = text(trust.field("certs")?.raw()?)?
+    let legacy = trust.get_field("version")?.is_none()
+    check(hex(run_id,48) && (!legacy || !partial),"bad session")?
+    if !legacy {
+        check(num(trust,"version")?==2 && trust.field("complete")?.as_bool()?!=partial,"wrong completion state")?
+    }
+    let saved = take(mut files,"validation.crjson")?
+    if !legacy { check(sha(saved)==get(trust,"report_sha256")?,"changed validation report")? }
+    let raw = text(take(mut files,"events.jsonl")?)?
+    check(raw.ends_with("\n") && !raw.contains("\r"),"truncated capture")?
+    let c = Chain {run:run_id}
+    configure(tmp,certs,false)?
+    let report = ""
+    for row in raw.lines() {
+        if accept(mut c,row,legacy)? {
+            let manifest = take(mut files,filename(c))?
+            report = validate(tmp,c.raw,manifest,certs,metadata(c))?
+            remember(mut c,sha(manifest))
+        }
+    }
+    check(!c.receipts.is_empty() && c.raw==raw && files.is_empty() && c.done!=partial &&
+          (!partial || c.count%8==1) && q(get(trust,"head")?)==c.ack &&
+          (legacy || c.count==num(trust,"records")?), "incomplete or inconsistent stream")?
+    if legacy {
+        let original = text(saved)?
+        let old = parse(original)?.field("manifests")?.index(0)?.field("assertions")?
+        let updated = parse(report)?.field("manifests")?.index(0)?.field("assertions")?
+        check(canonical(old,"",0)?==canonical(updated,"",0)?,"changed legacy assertions")?
+    }
+    c
+}

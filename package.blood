@@ -3,5 +3,7 @@ Package {
     version: "0.1.0"
     entry: "cautio.main"
     deps: [Dep { name: "bsqlite", caps: [.Clock, .Fs, .Stdio] }, Dep { name: "regex", source: .Blood }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }]
-    ffi: .Some { value: Ffi {} }
+    ffi: .Some { value: Ffi {
+        symbols: ["acl_get_fd_np", "acl_get_entry", "acl_get_tag_type", "acl_get_permset_mask_np", "acl_free", "fstat", "geteuid", "__error", "memcpy"]
+    } }
 }

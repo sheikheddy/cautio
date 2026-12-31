@@ -46,7 +46,7 @@ priv fn reference(s: str, start: u64, names: Map<str, str>) -> (str, u64) {
         let base: u8 = if hex { 16 } else { 10 }
         let code = std.num.parse_u64_radix(s[digits..end], base) ?? 65533u64
         if end < s.len() && s.byte(end) == ';' { end += 1 }
-        if code == 0 || code > 1114111 { return ("�", end) }
+        if code == 0 || (code >= 0xd800 && code <= 0xdfff) || code > 1114111 { return ("�", end) }
         if code >= 128 && code < 160 { return (std.text.from_scalar(std.text.windows_1252_char(code.to_u8())), end) }
         return (std.text.from_scalar(code.to_u32()), end)
     }
@@ -245,38 +245,56 @@ priv fn html_text(html: str, names: Map<str, str>) -> str {
 
 // Never follow a captured link outside its own snapshot, even inside wget trees.
 priv fn local_file(folder: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    if name == "" || name.starts_with("/") || name.contains("\0") { return ""; }
-    let path = "$folder/$name";
-    if !std.sys.Fs.exists(path)? { return ""; }
-    let resolved = std.sys.Fs.resolve(path)?;
-    if !resolved.starts_with("$folder/") || !std.sys.Fs.exists(resolved)? { return ""; }
-    if !(std.sys.Fs.stat(resolved)?.kind is .File) { return ""; }
-    resolved
+    regular_path(folder, name)?
 }
 
-priv fn prefix(path: str, limit: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?;
+priv fn prefix(path: str, limit: u64) -> Vec<u8> needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_source(path)?;
     defer std.sys.Fs.close_quiet(move fd);
     let st = std.sys.Fs.stat_fd(fd)?;
     if !(st.kind is .File) { fail std.sys.io(.Invalid, path); }
-    std.sys.Fs.read_exact_at(fd, 0, std.num.min(st.len, limit))?
+    let bytes = std.sys.Fs.read_exact_at(fd, 0, std.num.min(st.len, limit))?
+    if std.sys.Fs.stat_fd(fd)? != st || std.sys.Fs.stat(path)? != st { fail check_error("source changed during extraction") }
+    bytes
 }
 
 priv fn is_pdf(data: [u8]) -> bool {
     data.len() >= 5 && data[0] == 37 && data[1] == 80 && data[2] == 68 && data[3] == 70 && data[4] == 45
 }
 
-priv fn run_pdftotext(path: str) -> str needs { std.sys.Process } {
-    let cmd = std.sys.command("pdftotext")
-    cmd.args = ["-q", path.clone(), "-"]
-    cmd.timeout_ns = 30000000000u64
-    if (try std.sys.Process.run_status(cmd)).ok() is .Some(r) && r.status is .Code { code: 0 } {
-        return normalize(r.stdout)
-    }
-    ""
+priv fn run_pdftotext(path: str) -> str needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } {
+    (try {
+        let cmd = helper_command("pdftotext", "CAUTIO_PDFTOTEXT")?
+        // Poppler opens a path. Hand it a bounded private copy, never a mutable archive path.
+        let tmp = std.r#test.TempDir.with_prefix("cautio-pdf")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        private_dir(dir)?
+        let input = open_source(path)?
+        defer std.sys.Fs.close_quiet(move input)
+        let st = std.sys.Fs.stat_fd(input)?
+        if !(st.kind is .File) || st.len > 134217728 { return "" }
+        {
+            let copy = std.sys.Fs.open("$dir/input.pdf", .CreateNew)?
+            defer std.sys.Fs.close_quiet(move copy)
+            let offset: u64 = 0
+            while offset < st.len {
+                let n = std.num.min<u64>(st.len - offset, 1048576)
+                let chunk = std.sys.Fs.read_exact_at(input, offset, n)?
+                if offset == 0 && !is_pdf(chunk) { return "" }
+                std.sys.Fs.write_all(copy, chunk.view_of())?
+                offset += n
+            }
+        }
+        if std.sys.Fs.stat_fd(input)? != st || std.sys.Fs.stat(path)? != st { return "" }
+        cmd.cwd = dir.clone()
+        cmd.env = .Some(["HOME=$dir", "PATH=$HELPER_PATH"])
+        cmd.args = ["-q", "-enc", "UTF-8", "input.pdf", "-"]
+        normalize(helper_output(cmd, 8388608, "PDF extraction")?)
+    }).ok() ?? ""
 }
 
-priv fn page_text(folder: str, wget: str, names: Map<str, str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn page_text(folder: str, wget: str, names: Map<str, str>) -> str needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let file = local_file(folder, wget)?;
     if file != "" && is_pdf(prefix(file, 5)?) {
         let pdf_text = run_pdftotext(file);
@@ -296,9 +314,13 @@ priv fn page_text(folder: str, wget: str, names: Map<str, str>) -> str needs { s
     ""
 }
 
-priv fn extract(folder: str, names: Map<str, str>) -> (str, str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn extract(folder: str, names: Map<str, str>) -> (str, str) needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let path = "$folder/index.json";
-    let data = std.sys.Fs.read(path)?;
+    let fd = open_source(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd)?
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, 16777216)?
+    if before != std.sys.Fs.stat(path)? { fail check_error("capture metadata changed while reading") }
     let doc = try { std.json.Doc.parse(std.text.from_utf8_slice(data)?)? }
               catch { _ => fail std.sys.io(.Invalid, path) };
     let meta = doc.root();
@@ -357,10 +379,10 @@ test "cautio: orphan link, control bytes and table text order" {
 }
 
 test "cautio: empty embed falls through to searchable SingleFile text" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { DarwinAccess, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("cautio-fallback")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = std.r#test.TempDir.path(tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
         std.sys.Fs.write_atomic("$root/htmltotext.txt", "  \n")?
         std.sys.Fs.write_atomic("$root/output.html", "<html><embed src='file'></html>")?
         std.sys.Fs.write_atomic("$root/singlefile.html", "<p>archived body</p>")?

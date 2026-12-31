@@ -1,0 +1,83 @@
+name: Cautio checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cautio-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  portable:
+    name: Source and policy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - run: shasum -a 256 -c .github/ci/manifests.sha256
+      - run: mkdir "$RUNNER_TEMP/compiler"
+      - run: curl --proto '=https' -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-linux-x86_64.tar.gz -o "$RUNNER_TEMP/compiler/archive"
+      - run: shasum -a 256 -c "$GITHUB_WORKSPACE/.github/ci/portable.sha256"
+        working-directory: ${{ runner.temp }}/compiler
+      - run: tar -xf "$RUNNER_TEMP/compiler/archive" -C "$RUNNER_TEMP/compiler"
+      - run: echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+        working-directory: tools/ops
+      - run: shasum -a 256 -c .github/ci/manifests.sha256
+      - run: BLOOD_OFFLINE=1 blood check
+        working-directory: tools/ops
+      - run: blood build --frozen -o "$RUNNER_TEMP/check"
+        working-directory: tools/ops
+      - run: '"$RUNNER_TEMP/check" ci portable'
+
+  native:
+    name: macOS arm64 regression suite
+    needs: portable
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      BLOOD_TOOLCHAIN_AUTO: "0"
+      GIT_TERMINAL_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - run: shasum -a 256 -c .github/ci/manifests.sha256
+      - run: mkdir "$RUNNER_TEMP/compiler"
+      - run: curl --proto '=https' -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz -o "$RUNNER_TEMP/compiler/archive"
+      - run: shasum -a 256 -c "$GITHUB_WORKSPACE/.github/ci/native.sha256"
+        working-directory: ${{ runner.temp }}/compiler
+      - run: tar -xf "$RUNNER_TEMP/compiler/archive" -C "$RUNNER_TEMP/compiler"
+      - run: echo "$RUNNER_TEMP/compiler" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood pkg fetch
+        working-directory: tools/ops
+      - run: shasum -a 256 -c .github/ci/manifests.sha256
+      - run: BLOOD_OFFLINE=1 blood check
+        working-directory: tools/ops
+      - run: blood build --frozen -o "$RUNNER_TEMP/check"
+        working-directory: tools/ops
+      - run: '"$RUNNER_TEMP/check" ci native'
+
+  gate:
+    name: Cautio required
+    if: always()
+    needs: [portable, native]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require both suites to pass
+        run: test "${{ needs.portable.result }}" = success && test "${{ needs.native.result }}" = success

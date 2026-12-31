@@ -1,0 +1,154 @@
+namespace cautio
+
+// Synthetic PRETTY payload logs. Units, sample cadence, values and warning
+// threshold are illustrative, not a spacecraft interface or flight limits.
+// The warning starts segment 73, so the lead-up is entirely in segment 72.
+priv fn pretty_segment(n: u64) -> str {
+    let out = std.text.Builder.new()
+    for r in 0..128u64 {
+        let seq = n * 128 + r
+        let temp = if seq >= 9334 && seq <= 9344 { 60 + (seq - 9334) } else { 45 + seq % 8 }
+        let event = if seq == 9344 { "seppThermalWarning" } else { "sample" }
+        out.push_str("{\"seq\":$seq,\"t_s\":${seq * 30},\"sepp_C\":$temp,\"gnss_sats\":${6 + seq % 5},\"event\":\"$event\"}\n")
+    }
+    std.text.Builder.finish(move out)
+}
+
+priv fn pretty_name(n: u64) -> str {
+    let digits = "${10000 + n}"
+    "seg-${digits[1..5]}.txt"
+}
+
+priv fn pretty_insert(mut db: bsqlite.Database, n: u64, body: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let file = FolderFile { mtime: n.to_i64(), size: body.len().to_i64(), kind: "txt" }
+    folder_insert_doc(mut db, pretty_name(n), file, "", body)?
+}
+
+// Verify exact rows, including IDs and newest-first order, before reporting counts.
+priv fn pretty_query(mut db: bsqlite.Database, label: str, query: str, expected: Vec<u64>)
+    needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let spec = compile_query(query, false)
+    if spec is QuerySpec.Invalid { .. } { fail bsqlite.Error.Usage }
+    let rows = folder_search_db(mut db, spec)?
+    let want = std.text.Builder.new()
+    for n in expected {
+        let name = pretty_name(n)
+        want.push_str("${folder_id(name)}\t$n\t$name\t$name\n")
+    }
+    if rows != std.text.Builder.finish(move want) { fail bsqlite.Error.Corrupt }
+    let hits = rows.lines()
+    let first = if hits.len() == 1 { " ${label}_file=${hits[0].split("\t")[3]}" } else { "" }
+    std.sys.Stdio.write_out("${label}=${hits.len()}$first\n")?
+}
+
+// One exact, unique literal in this fixture. The same body is available to
+// both searches. Use the segment number recorded in docs.mtime as its offset
+// table key, including when a replacement changes the database rowid.
+priv fn pretty_indexed_hit(mut db: bsqlite.Database, trace: [u8], cuts: [u64], query: str) -> u64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = folder_search_db(mut db, compile_query(query, false))?.lines()
+    if rows.len() != 1 { fail bsqlite.Error.Corrupt }
+    let fields = rows[0].split("\t")
+    if fields.len() != 4 { fail bsqlite.Error.Corrupt }
+    let n = try { std.num.parse_u64(fields[1])? } catch { _ => fail bsqlite.Error.Corrupt }
+    if n >= cuts.len() - 1 || fields[0] != folder_id(pretty_name(n)) { fail bsqlite.Error.Corrupt }
+    let .Some(at) = std.bytes.rfind(trace[cuts[n]..cuts[n + 1]], query) else { fail bsqlite.Error.Corrupt }
+    cuts[n] + at
+}
+
+// The scan-only entry links the same generation, selection and framing code
+// without requiring a filesystem, database or regex implementation.
+priv fn pretty_scan(mut cuts: Vec<u64>, marker: str, budget: u64) -> (str, u64, str)
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.text.Builder.new()
+    let bytes: u64 = 0
+    for n in 0..128u64 {
+        let text = pretty_segment(n)
+        cuts.push(bytes)
+        bytes += text.len()
+        input.push_str(text)
+    }
+    cuts.push(bytes)
+    let trace = std.text.Builder.finish(move input)
+    let hash = fnv64(14695981039346656037, trace)
+    if bytes != 1135351 || hash != 0x62ac9d5a59d6b538 { fail std.sys.io(.Invalid, "bad synthetic input") }
+    std.sys.Stdio.write_out("segments=${cuts.len() - 1} records=${(cuts.len() - 1) * 128} bytes=$bytes fnv64=${hex_u64(hash)}\n")?
+
+    let tail = trace[bytes - budget..bytes]
+    if tail.contains(marker) { fail std.sys.io(.Invalid, "unexpected marker in tail") }
+    std.sys.Stdio.write_out("tail_bytes=${tail.len()} tail_hits=0\n")?
+    let .Some(hit) = std.bytes.rfind(trace, marker) else { fail std.sys.io(.Invalid, "missing marker") }
+    let scan = context_window(trace, hit, budget)?
+    std.sys.Stdio.write_out("scan_hit=$hit scan_bytes=${scan.len()}\n")?
+
+    (trace, hit, scan)
+}
+
+priv fn pretty_packet(reply: str, budget: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Frame the JSONL records as one JSON array for the line-based verifier.
+    let packet = "[${reply.trim().replace("\n", ",")}]"
+    if packet.len() > budget { fail std.sys.io(.Invalid, "oversized packet") }
+    std.sys.Stdio.write_out("packet_bytes=${packet.len()} packet=$packet\n")?
+}
+
+pub fn run_pretty_scan() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let cuts = Vec.new<u64>()
+    let (_, _, reply) = pretty_scan(mut cuts, "seppThermalWarning", 500)?
+    pretty_packet(reply, 500)?
+    std.sys.Stdio.write_out("result=pass\n")?
+}
+
+pub fn run_pretty() needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let marker = "seppThermalWarning"
+    let budget: u64 = 500
+    let cuts = Vec.new<u64>()
+    let (trace, hit, scan) = pretty_scan(mut cuts, marker, budget)?
+    let newest = Vec.new<u64>()
+    for n in 0..128u64 { newest.push(127 - n) }
+    let db = bsqlite.Database.open_memory_rw()?
+    defer bsqlite.Database.close(move db)
+    folder_begin(mut db)?
+    for n in 0..newest.len() {
+        pretty_insert(mut db, n, trace[cuts[n]..cuts[n + 1]])?
+    }
+    let _ = db.exec("COMMIT")?
+    std.sys.Stdio.write_out("indexed=${newest.len()}\n")?
+    let indexed_hit = pretty_indexed_hit(mut db, trace, cuts.view_of(), marker)?
+    let reply = context_window(trace, indexed_hit, budget)?
+    if hit != indexed_hit || scan != reply || reply.len() > budget { fail bsqlite.Error.Corrupt }
+    std.sys.Stdio.write_out("indexed_hit=$indexed_hit context_bytes=${reply.len()}\n")?
+    pretty_packet(reply, budget)?
+
+    pretty_query(mut db, "marker", marker, [73])?
+    pretty_query(mut db, "common", "sample", newest)?
+    pretty_query(mut db, "regex_marker", "/seppThermal[A-Z][a-z]+/", [73])?
+    pretty_query(mut db, "regex_miss", "/[0-9]{10}/", [])?
+
+    let edited = pretty_segment(73).replace(marker, "seppRecovered")
+    edited.push("{\"seq\":17000,\"event\":\"newMarker\"}\n")
+    let _ = db.exec("BEGIN")?
+    folder_remove_doc(mut db, pretty_name(73))?
+    pretty_insert(mut db, 73, edited)?
+    let _ = db.exec("COMMIT")?
+    std.sys.Stdio.write_out("updated=${pretty_name(73)}\n")?
+    pretty_query(mut db, "appended", "newMarker", [73])?
+    pretty_query(mut db, "replacement", "seppRecovered", [73])?
+    pretty_query(mut db, "stale", marker, [])?
+    let integrity = db.query("PRAGMA integrity_check")?
+    if integrity.len() != 1 || integrity.rows[0].vals[0].as_str() != .Some("ok") {
+        fail bsqlite.Error.Corrupt
+    }
+    std.sys.Stdio.write_out("integrity=ok result=pass\n")?
+}
+
+test "PRETTY: recover an event without an index" {
+    provide { std.sys.SystemStdio } {
+        run_pretty_scan()?
+    }
+}
+
+test "PRETTY: replay telemetry with the Cautio folder index and search engine" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        run_pretty()?
+    }
+}

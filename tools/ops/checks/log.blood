@@ -1,0 +1,109 @@
+namespace ops
+priv fn executable(key:str,name:str)->str needs {std.sys.Process,std.sys.Env,std.sys.Fs} fails {std.sys.IoError} {
+    if env(key)!="" {return abs(env(key))?}
+    abs(run(".","/usr/bin/which",[name.clone()])?.trim())?
+}
+priv fn signed_case(tmp:str,name:str,exe:str)->Case needs { std.sys.Process,std.sys.Fs,std.sys.Env } fails { std.sys.IoError } {
+    let c=sample(tmp,name,exe)?
+    c.env.insert("CAUTIO_TRUST_DIR","${c.dir}/trust")
+    c.env.insert("CAUTIO_OPENSSL",executable("CAUTIO_OPENSSL","openssl")?)
+    c.env.insert("CAUTIO_C2PATOOL",executable("CAUTIO_C2PATOOL","c2patool")?)
+    c.env.insert("CAUTIO_LOG_QUERIES","0")
+    put("${c.root}/private-name.txt","private content\n")?
+    let _=cli(c,["index"])?
+    c
+}
+priv fn init_log(c:Case)->str needs { std.sys.Process } fails { std.sys.IoError } { cli(c,["check","--init-log","${c.dir}/log"])? }
+priv fn log_checks(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    let c=signed_case(tmp,"encrypted",exe)?
+    let d=c.dir
+    let secret="$d/.cautio-passphrase"
+    let log="$d/log"
+    c.env.insert("CAUTIO_LOG_PASSPHRASE_FILE",secret.clone())
+    for v in ["","short","one long line followed by\na second line\n",utf(repeated(120,513))?] {
+        put(secret,v)?
+        refuse(c,["check","--init-log",log.clone()])?
+        need(!exists(log)?,"preflight created log")?
+    }
+    // Disposable local fixture. Generate new entropy, never load a user's passphrase.
+    let pass=run(d,"/usr/bin/openssl",["rand","-hex","32"])?.trim().clone()
+    put(secret,"$pass\n")?
+    perms(secret,"644")?
+    refuse(c,["check","--init-log",log.clone()])?
+    perms(secret,"600")?
+    link(secret,"$d/link")?
+    c.env.insert("CAUTIO_LOG_PASSPHRASE_FILE","$d/link")
+    refuse(c,["check","--init-log",log.clone()])?
+    c.env.insert("CAUTIO_LOG_PASSPHRASE_FILE",secret.clone())
+    need(!init_log(c)?.contains(pass),"passphrase in output")?
+    let key=one("$d/trust","key.pem")?
+    let head=one("$d/trust","HEAD")?
+    let before=read(head)?
+    need(read(key)?.starts_with("-----BEGIN ENCRYPTED PRIVATE KEY-----") && (std.sys.Fs.stat(key)?.mode&511)==384,"encrypted key")?
+    let expected=sha(cli(c,["check","--print-manifest"])?)
+    need(std.enc.hex_str(std.sys.Fs.read("$log/1.p7m")?).contains(std.enc.hex_str(expected)),"wrong log content")?
+    put(secret,sha(pass))?
+    refuse(c,["check","--append",log.clone()])?
+    let _=c.env.remove("CAUTIO_LOG_PASSPHRASE_FILE")
+    refuse(c,["check","--append",log.clone()])?
+    need(read(head)?==before && !exists("$log/2.p7m")?,"head changed")?
+    let _=cli(c,["check","--verify-data",log.clone()])?
+    put(secret,pass)?
+    c.env.insert("CAUTIO_LOG_PASSPHRASE_FILE",secret.clone())
+    let _=cli(c,["check","--append",log.clone()])?
+    remove(secret)?
+    let _=cli(c,["check","--verify-data",log.clone()])?
+    put("$log/extra","")?
+    refuse(c,["check","--verify-data",log.clone()])?
+    remove("$log/extra")?
+    let good=read(head)?
+    put(head,good.replace("v1 2 ","v1 10001 "))?
+    refuse(c,["check","--verify-data",log.clone()])?
+    put(head,good)?
+    let first=sha(std.sys.Fs.read("$log/1.p7m")?)
+    let second=sha(std.sys.Fs.read("$log/2.p7m")?)
+    need(good=="cautio-head-v1 2 $second\n","head digest")?
+    let st=std.sys.Fs.stat(head)?
+    for pin_text in [second.clone(),first.clone(),second.clone()] {
+        c.env.insert("CAUTIO_EXPECT_HEAD",pin_text.clone())
+        if pin_text==first { refuse(c,["check","--verify-data",log.clone()])? }
+        else { need(cli(c,["check","--verify-data",log.clone()])?.contains(second),"head pin")? }
+        need(st==std.sys.Fs.stat(head)? && read(head)?==good,"verification changed head")?
+        pin("$log/1.p7m",first)?
+        pin("$log/2.p7m",second)?
+    }
+    let plain=signed_case(tmp,"unencrypted",exe)?
+    let w=plain.dir
+    refuse(plain,["check","--init-log","${plain.root}/inside"])?
+    let _=init_log(plain)?
+    let k=one("$w/trust","key.pem")?
+    hard(k,"$w/alias")?
+    refuse(plain,["check","--append","$w/log"])?
+    remove("$w/alias")?
+    put("$w/.cautio-passphrase",sha(pass))?
+    plain.env.insert("CAUTIO_LOG_PASSPHRASE_FILE","$w/.cautio-passphrase")
+    refuse(plain,["check","--append","$w/log"])?
+    let _=plain.env.remove("CAUTIO_LOG_PASSPHRASE_FILE")
+    for file in ["HEAD","signer.pem"] {
+        let path=one("$w/trust",file)?
+        acl(path,"allow write")?
+        defer clear_acl(path)?
+        refuse(plain,["check","--verify-data","$w/log"])?
+        refuse(plain,["check","--append","$w/log"])?
+        need(!exists("$w/log/2.p7m")?,"ACL allowed append")?
+    }
+    let openssl=executable("CAUTIO_OPENSSL","openssl")?
+    let anchor=one("$w/trust","HEAD")?
+    let old=read(anchor)?
+    let entry=sha(safe("$w/log/1.p7m",1048576)?)
+    double_at("$w/test-validator")?
+    put("$w/fixture-only",openssl)?
+    plain.env.insert("CAUTIO_OPENSSL","$w/test-validator")
+    refuse(plain,["check","--append","$w/log"])?
+    need(exists("$w/changed")? && !exists("$w/log/2.p7m")? && read(anchor)?==old,"staged log changed after validation")?
+    pin("$w/log/1.p7m",entry)?
+    plain.env.insert("CAUTIO_OPENSSL",openssl.clone())
+    let _=cli(plain,["check","--append","$w/log"])?
+    let _=cli(plain,["check","--verify-data","$w/log"])?
+    emit("PASS encrypted and public verification, links, ACLs, bad passphrases and pinned heads")?
+}

@@ -1,0 +1,127 @@
+namespace ops
+// The cursor returns the first matching key. Other readers may choose the
+// last one, so reject duplicate names after unescaping, including in arrays.
+priv fn unique_fields(node: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let fields = node
+    if node.kind()? is .Object {
+        let seen = Set.new<str>()
+        while fields.next_field()? is .Some(item) {
+            if !seen.insert(std.json.key_str(item.key_raw)?) || !unique_fields(item.value)? { return false }
+        }
+    } else if node.kind()? is .Array {
+        while fields.next_elem()? is .Some(item) { if !unique_fields(item)? { return false } }
+    }
+    true
+}
+priv fn document(s:[u8])->std.json.Cursor fails { std.json.Bad,std.sys.IoError } {
+    let it=std.json.Cursor.new(s)
+    let .Some(doc) = it.next_doc()? else { fail reject("empty JSON") }
+    need(unique_fields(doc)?,"ambiguous JSON field")?
+    need(it.next_doc()?.is_none(),"trailing document")?
+    std.json.Cursor.new(s)
+}
+priv fn quote(s:str)->str { std.json.encode(s) }
+priv fn field(d:std.json.Cursor,key:str)->str fails { std.json.Bad } { d.field(key)?.as_str()? }
+priv fn scan_ok(raw:str)->bool fails { std.json.Bad,std.sys.IoError } {
+    let d=document(raw)?
+    let desc=d.field("descriptor")?
+    let source=d.field("source")?
+    need(field(desc,"name")?=="grype" && field(source,"type")?=="sbom-file" &&
+        field(source,"target")?=="receipt-deps.cdx.json","unexpected scan source")?
+    let db=desc.field("db")?
+    let status=db.field("status")?
+    need(status.field("valid")?.as_bool()? && field(status,"built")?!="" && db.field("providers")?.get_field("github")?.is_some() &&
+        db.field("providers")?.get_field("nvd")?.is_some(),"missing Grype database")?
+    if d.get_field("ignoredMatches")? is .Some(list) { let rows=list; need(rows.next_elem()?.is_none(),"ignored matches")? }
+    let c=desc.field("configuration")?
+    need(c.field("match")?.field("rust")?.field("using-cpes")?.as_bool()?,"missing Rust CPE matching")?
+    let cfg=c.field("db")?
+    need(!cfg.field("auto-update")?.as_bool()? && cfg.field("validate-age")?.as_bool()? &&
+        cfg.field("validate-by-hash-on-start")?.as_bool()? && !c.field("check-for-app-update")?.as_bool()? &&
+        c.field("show-suppressed")?.as_bool()? && c.field("include-matcher-suppressions")?.as_bool()? &&
+        !c.field("only-fixed")?.as_bool()? && !c.field("only-notfixed")?.as_bool()? && field(c,"fail-on-severity")?=="high","unreviewed scan settings")?
+    for key in ["ignore-wontfix","exclude"] {
+        let value=utf(c.field(key)?.raw()?)?
+        need(value=="[]" || value=="\"\"" || value=="false" || value=="null","filtered scan")?
+    }
+    let clear=true
+    let matches=d.field("matches")?
+    while matches.next_elem()? is .Some(row) {
+        let severity=field(row.field("vulnerability")?,"severity")?
+        if severity=="High" || severity=="Critical" { clear=false }
+        else { need(severity=="Negligible" || severity=="Low" || severity=="Medium","unknown severity")? }
+    }
+    clear
+}
+priv fn cargo_inventory(lock:str,native:bool)->Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw=read(lock)?
+    need(sha(raw)==(if native {NATIVE} else {UPSTREAM}),"unexpected dependency lock")?
+    let pkgs=raw.split("[[package]]")
+    let items=Vec.new<str>()
+    for i in 1..pkgs.len() {
+        let rows=pkgs[i].trim().lines()
+        need(rows.len()>=2 && rows[0].starts_with("name = \"") && rows[1].starts_with("version = \""),"invalid Cargo.lock")?
+        let name=rows[0].split("\"")[1].clone()
+        let v=rows[1].split("\"")[1].clone()
+        items.push("{\"type\":\"library\",\"name\":${quote(name)},\"version\":${quote(v)},\"purl\":\"pkg:cargo/$name@$v\"}")
+    }
+    items
+}
+priv fn inventory_json(source:str)->str needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    let native=std.sys.Fs.stat(source)?.kind is .Dir
+    let path=abs(source)?
+    if native { verify_runtime(path)? }
+    let items=cargo_inventory(if native {"$path/receipt/Cargo.lock"} else {path.clone()},native)?
+    let tool_version=if native { isolated(path,"$path/bin/c2patool",["--version"],[])? } else {run(".","c2patool",["--version"])?}
+    need(tool_version.trim()=="c2patool 0.29.1","unexpected c2patool")?
+    let ssl=if native {isolated(path,"$path/bin/openssl",["version"],["OPENSSL_CONF=$path/ssl/openssl.cnf"])?} else {run(".","openssl",["version"])?}
+    let parts=ssl.split(" ")
+    need(parts.len()>1 && parts[1].split(".").len()==3,"bad OpenSSL version")?
+    let version=parts[1]
+    for n in version.split(".") { need(digits(n),"unreviewed OpenSSL suffix")? }
+    items.push("{\"type\":\"library\",\"name\":\"openssl\",\"version\":\"$version\",\"cpe\":\"cpe:2.3:a:openssl:openssl:$version:*:*:*:*:*:*:*\"}")
+    if native {need(version=="4.1.1" && items.len()==485,"unexpected build inventory")?}
+    "{\"bomFormat\":\"CycloneDX\",\"specVersion\":\"1.5\",\"version\":1,\"components\":[${std.text.join(items,",")}]}"
+}
+priv fn scan(source:str,out:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    let sbom=inventory_json(source)?
+    mkdir(out)?
+    put("$out/receipt-deps.cdx.json",sbom)?
+    let cmd=command(out,"grype",["sbom:receipt-deps.cdx.json","-o","json","--fail-on","high"])
+    let e:Vec<str>=["GRYPE_MATCH_RUST_USING_CPES=true","GRYPE_DB_AUTO_UPDATE=false","GRYPE_DB_VALIDATE_AGE=true",
+        "GRYPE_DB_VALIDATE_BY_HASH_ON_START=true","GRYPE_SHOW_SUPPRESSED=true","GRYPE_INCLUDE_MATCHER_SUPPRESSIONS=true","GRYPE_CHECK_FOR_APP_UPDATE=false"]
+    for key in ["PATH","HOME","TMPDIR","GRYPE_DB_CACHE_DIR"] { if env(key)!="" { e.push("$key=${env(key)}") } }
+    cmd.env=.Some(move e)
+    cmd.timeout_ns=180000000000
+    let r=std.sys.run_bytes(cmd,134217728)?
+    publish_bytes("$out/grype.json",r.stdout)?
+    need(!r.timed_out && !r.truncated,"incomplete Grype output")?
+    let .Code {code}=r.status else {fail reject("Grype terminated")}
+    need(read("$out/receipt-deps.cdx.json")?==sbom,"inventory changed during scan")?
+    let status=scan_status(utf(r.stdout)?,code)?
+    if status!=0 {
+        std.sys.Stdio.eprintln(if status==2 {"high or critical findings"} else {"Grype scan failed"})
+        std.sys.Process.exit(status)
+    }
+}
+priv fn scan_status(raw:str,code:u8)->u8 fails {std.sys.IoError,std.json.Bad} {
+    if code!=0 && code!=2 {return code}
+    if scan_ok(raw)? && code==0 {0} else {2}
+}
+priv fn bad_scan(s:str)->bool { let ok:Option<bool>=try scan_ok(s); ok.is_none() }
+test "Grype requires a complete unfiltered scan and rejects unknown severities" {
+    let ok=r#"{"matches":[],"source":{"type":"sbom-file","target":"receipt-deps.cdx.json"},"descriptor":{"name":"grype","db":{"status":{"valid":true,"built":"2026-12-30"},"providers":{"github":{},"nvd":{}}},"configuration":{"match":{"rust":{"using-cpes":true}},"db":{"auto-update":false,"validate-age":true,"validate-by-hash-on-start":true},"check-for-app-update":false,"show-suppressed":true,"include-matcher-suppressions":true,"exclude":[],"only-fixed":false,"only-notfixed":false,"ignore-wontfix":"","fail-on-severity":"high"}}}"#
+    assert scan_ok(ok)?
+    assert bad_scan(ok.replace(r#""matches":[]"#,r#""matches":[],"ma\u0074ches":[{}]"#))
+    assert bad_scan(ok.replace(r#""valid":true"#,r#""valid":true,"valid":false"#))
+    assert bad_scan(ok.replace("\"using-cpes\":true","\"using-cpes\":false"))
+    assert scan_status(ok,0)?==0 && scan_status(ok,2)?==2 && scan_status("",3)?==3
+    for name in ["source","sbom-file","receipt-deps.cdx.json","grype","using-cpes","valid","validate-age","validate-by-hash-on-start","show-suppressed","include-matcher-suppressions","auto-update","check-for-app-update","only-fixed","github","nvd"] {
+        assert bad_scan(ok.replace(name,"missing"))
+    }
+    let report=ok.replace("\"matches\":[]","\"matches\":[{\"vulnerability\":{\"severity\":\"High\"}}]")
+    assert scan_status(report,0)?==2 && scan_status(report,2)?==2
+    assert !scan_ok(report)? && !scan_ok(report.replace("High","Critical"))? && scan_ok(report.replace("High","Medium"))?
+    assert bad_scan(report.replace("High","Unknown"))
+    assert bad_scan(ok.replace("\"matches\"","\"ignoredMatches\":[{}],\"matches\""))
+}

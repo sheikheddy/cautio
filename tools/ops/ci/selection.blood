@@ -1,0 +1,132 @@
+namespace ops
+priv const ROOT_SIGN:str="cautio.signed log: public verification, wrong key, modified entry, rollback and external pin"
+priv fn forbidden(name:str)->bool {
+    name==ROOT_SIGN || name=="bench.canonical headers use sorted keys and bind every field" ||
+    name=="bench.dual signing" || name=="signer.temporary nonpersistent keys sign P384 and reject P256"
+}
+priv fn approved(log:str,want:Vec<str>,preview:bool,full:bool)->bool {
+    let pending=Set.new<str>()
+    for s in want {
+        if (!full && forbidden(s)) || s=="" || !pending.insert(s.clone()) {return false}
+    }
+    let n=want.len()
+    if n==0 || (full && !preview) {return false}
+    let listed=if preview {n} else {0u64}
+    let ran=n-listed
+    let expected="ok listed=$listed picked=$n executed=$ran passed=$ran failed=0 skipped=0 refused=0"
+    let rows=log.trim().lines()
+    if rows.is_empty() || rows[rows.len()-1]!=expected {return false}
+    let suffix=" (depth 0, Direct) native"
+    for row in rows {
+        if row.contains(" (depth ") {
+            if !row.ends_with(suffix) || !pending.remove(row[0..row.len()-suffix.len()]) {return false}
+        }
+    }
+    pending.len()==0
+}
+priv fn selected(dir:str,cmd:Vec<str>,names:Vec<str>,preview:bool,full:bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    let v=cmd.clone()
+    if !preview {v.push("--timeout");v.push("300")}
+    v.push(if preview {"--list"} else {"--show-output"})
+    let out=run(dir,"blood",move v)?
+    need(approved(out,names,preview,full),"unexpected test selection in $dir\n$out")?
+}
+priv fn reviewed(dir:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let names=read(if dir=="." {".github/ci/blood-tests.txt"} else {"$dir/ci-tests.txt"})?.lines()
+    let allow=Vec.new<str>()
+    let all=names.clone()
+    let cmd:Vec<str>=["test","--frozen"]
+    if dir=="." {
+        all.push(ROOT_SIGN.clone())
+        for base in [".","pkg/bsqlite/fts5"] {
+            for file in std.sys.Fs.list(base)? {
+                if file.kind is .File && file.name.ends_with(".blood") {
+                    let path="$base/${file.name}"
+                    if read(path)?.contains("test \"") {cmd.push(path)}
+                }
+            }
+        }
+    }
+    selected(dir,cmd,all,true,true)?
+    for name in names {
+        if forbidden(name) { continue }
+        let prefix=name.split(".")[0].clone()
+        need(name.len()>prefix.len()+1,"bad inventory")?
+        cmd.push("-k")
+        cmd.push(name[prefix.len()+1..name.len()].clone())
+        allow.push(name.clone())
+    }
+    selected(dir,cmd,allow,true,false)?
+    selected(dir,cmd,allow,false,false)?
+    emit("PASS $dir ${allow.len()} reviewed tests")?
+}
+priv fn workspaces()->Vec<str> {
+    [".","tools/ops","benchmarks","tools/signer","tools/launcher","satellite/arm"]
+}
+priv fn lint_ok(dir:str,log:str,baseline:str)->bool {
+    let dirs=workspaces()
+    if !dirs.contains(dir) {return false}
+    let pending=Set.new<str>()
+    for row in baseline.lines() {
+        let fields=row.split(" ")
+        if fields.len()<4 || !dirs.contains(fields[0]) || (fields[0]==".")!=(dir==".") ||
+            !digest_text(fields[fields.len()-1]) {return false}
+        if fields[0]==dir && !pending.insert(row.clone()) {return false}
+    }
+    // Blood 0.0.22 emits a single summary only on a clean run.
+    if log.trim()=="ok: 0 lint findings" {return pending.len()==0}
+    if log.trim().is_empty() {return false}
+    for line in log.lines() {
+        let parts=line.split(": advice lint[")
+        if parts.len()!=2 || parts[0].is_empty() {return false}
+        let rule=parts[1].split("] (")
+        if rule.len()!=2 || rule[0].is_empty() {return false}
+        let body=rule[1].split("): ")
+        if body.len()<2 || body[0].is_empty() {return false}
+        // Pin the full diagnostic, including source coordinates when Blood emits them.
+        if !pending.remove("$dir ${body[0]} ${rule[0]} ${sha(line)}") {return false}
+    }
+    pending.len()==0
+}
+priv fn lint(dir:str) needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    let r=std.sys.run_bytes(command(dir,"blood",["lint","--frozen"]),4194304)?
+    let log="${utf(r.stdout)?}${utf(r.stderr)?}"
+    let path=if dir=="." {".github/ci/lint-baseline.txt"} else {".github/ci/workspace-lint.txt"}
+    need(!r.timed_out && !r.truncated && r.status is .Code {code:0} && lint_ok(dir,log,read(path)?),"unexpected or stale diagnostics $dir ($path)\n$log")?
+    emit("PASS lint $dir")?
+}
+test "CI rejects skipped, unsafe, duplicate and non-direct tests before execution" {
+    let name="ops.example"
+    let row="$name (depth 0, Direct) native\n"
+    let summary="ok listed=1 picked=1 executed=0 passed=0 failed=0 skipped=0 refused=0"
+    let report="$row$summary"
+    assert approved(report,[name.clone()],true,false)
+    assert !approved(report,[name.clone()],false,false)
+    assert !approved(report.replace(name,ROOT_SIGN),[ROOT_SIGN.clone()],true,false)
+    assert !approved(report,[name.clone(),name.clone()],true,false)
+    for bad in ["",row.clone(),"$row$report",report.replace("Direct","TransitiveDef"),report.replace("ops.","bad."),report.replace("failed=0","failed=1"),
+        report.replace("skipped=0","skipped=1"),report.replace("refused=0","refused=1"),"$report\nextra"] {assert !approved(bad,[name.clone()],true,false)}
+}
+
+test "CI lint binds workspace site details and exact occurrence set" {
+    let a="file.blood:3:7: advice lint[key] (ops.example): first"
+    let b="file.blood:7:2: advice lint[key] (ops.example): second"
+    let one="tools/ops ops.example key ${sha(a)}\n"
+    let both="${one}tools/ops ops.example key ${sha(b)}\n"
+    let clean="ok: 0 lint findings\n"
+    assert lint_ok("tools/ops","$a\n",one)
+    assert lint_ok("tools/ops","$b\n$a\n",both)
+    assert lint_ok("benchmarks",clean,both)
+    assert lint_ok(".",clean,"")
+    assert !lint_ok("benchmarks",a,one)
+    assert !lint_ok("tools/ops",a,"$one$one")
+    assert !lint_ok("tools/ops",clean,"typo ops.example key ${sha(a)}")
+    assert !lint_ok("tools/ops",clean,"tools/ops ops.example key")
+    assert !lint_ok("tools/ops",a,both)
+    for bad in [clean.clone(),"$a\n$a",b.clone(),a.replace("3:7","4:7"),a.replace("first","changed"),"warning: $a"] {
+        assert !lint_ok("tools/ops",bad,one)
+    }
+    for bad in ["","ok: 1 lint findings","${clean}warning","warning\n$clean","unexpected"] {
+        assert !lint_ok(".",bad,"")
+    }
+}

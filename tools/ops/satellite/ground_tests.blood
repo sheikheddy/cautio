@@ -1,0 +1,108 @@
+namespace ops
+test "ground measurements must belong to this run and fit its wall clock" {
+    let files=Map.new<str,Vec<u8>>()
+    for key in names() {files.insert(key.clone(),std.bytes.of_str(key))}
+    let marks=fingerprints(files,names())?
+    let launch="expected_arm="
+    let expected="scan=128\nresult=pass\n"
+    let metrics="elapsed_ms=1405 user_us=1200000 system_us=25000 max_rss_kib=3072 wasm_bytes=1234"
+    let good="$expected$metrics\n"
+    let begin="start_utc=2026-12-31T02:00:00Z\nuname=Linux armv7l\nuser=exp uid=1024\n$marks"
+    let run="search: start_utc=2026-12-31T02:00:01Z cap=210s\nrow=1 elapsed_us=415\nrow=2 elapsed_us=1405000\nsummary: $metrics\n"
+    let info="$begin${run}search: exit=0 end_utc=2026-12-31T02:00:03Z seconds=2\nend_utc=2026-12-31T02:00:03Z seconds=3 status=0\n"
+    assert check_run(files,RunOutput { info:info, summary:good },launch,expected)?.contains("result 1404585 us")
+    for bad in [info.replace("seconds=3","seconds=2"),info.replace("1024","0"),info.replace("  run\n","  other\n"),
+        info.replace("1405000","414"),info.replace("415","1406000"),info.replace("row=2","row=1"),info.replace("1405 ","1406 "),
+        info.replace("exit=0","exit=1"),info.replace("status=0","status=1"),info.replace("02:00:01","02:00:04"),""] {
+        assert (try check_run(files,RunOutput { info:bad, summary:good },launch,expected)).is_err()
+    }
+    for bad in [good.replace("128","127"),good.replace("pass","fail"),good.replace("=3072","=0"),good.replace("1234","134217729"),
+        good.replace("=1200000","=180000000"),good.replace("1405","01405"),good.replace("=25000","=-1"),"$good\n",""] {
+        assert (try check_run(files,RunOutput { info:info, summary:bad },launch,expected)).is_err()
+    }
+}
+test "return archive enforces names, single result set, sizes and completeness" {
+    for mode_id in 0..6 {
+        let writer=tar.Writer.new()
+        let buf=Vec.new<u8>()
+        for n in results() {
+            let path="set/toGround/$n"
+            let bytes=std.bytes.of_str(n)
+            if n=="stderr.txt" {
+                if mode_id==1 {path="second/toGround/$n"}
+                if mode_id==2 {path="set/toGround/run-info.txt"}
+                if mode_id==3 {path="0,/toGround/$n"}
+                if mode_id==4 {bytes=repeated(1,65537)}
+                if mode_id==5 {continue}
+            }
+            let hdr=tar.Header {path:path.clone(),mode:420,uid:1024,gid:1024,uname:"exp",gname:"exp",size:bytes.len()}
+            writer.write_entry(hdr,bytes.view_of(),mut buf)?
+        }
+        writer.finish(mut buf)?
+        // Writer rejects traversal. Use two equal-sum byte pairs so the tar checksum stays valid.
+        if mode_id==3 {assert buf[2048]==48 && buf[2049]==44; buf[2048]=46; buf[2049]=46}
+        let gzip=std.compress.gzip.compress(buf)
+        assert (try unpack(gzip,false)).is_ok()==(mode_id==0)
+        assert (try unpack(gzip,true)).is_err()
+        gzip[0]=0
+        assert (try unpack(gzip,false)).is_err()
+    }
+}
+test "ARM program requires a static hard float executable with separate code and stack" {
+    let h=repeated(0,160)
+    h[0]=127
+    h[1]=69
+    h[2]=76
+    h[3]=70
+    for i in 4..7 {h[i]=1}
+    h[16]=2
+    h[18]=40
+    h[25]=16
+    h[28]=52
+    h[37]=4
+    h[39]=5
+    h[40]=52
+    h[42]=32
+    h[44]=2
+    h[52]=1
+    h[61]=16
+    h[68]=128
+    h[72]=128
+    h[76]=5
+    h[81]=16
+    h[84]=81
+    h[85]=229
+    h[86]=116
+    h[87]=100
+    h[108]=6
+    assert (try elf(h)).is_ok()
+    for index in [0u64,4,16,18,25,28,37,39,42,44,52,61,68,72,76,81,84,108] {
+        let bad=h.clone()
+        bad[index]=0
+        assert (try elf(bad)).is_err()
+    }
+    for flag in [2u8,3u8,7u8] {let bad=h.clone(); bad[76]=flag; assert (try elf(bad)).is_err()}
+}
+test "manifest pin and full readback reject malformed or substituted editions" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("edition")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d=std.r#test.TempDir.path(tmp)
+        let h=sha("x")
+        let row="cautio-v1 1 $h\n$h\n"
+        for bad in ["","\n","$row$h\n",row.replace(" 1 "," 0 "),row.replace(" 1 "," 01 "),row.replace(" 1 "," 68719476737 "),
+            row.replace("\n","\r\n"),row.replace(h,"a"),row.replace("v1","v2"),row.trim().clone()] {
+            put("$d/map",bad)?
+            assert (try manifest("$d/map",sha(bad))).is_err()
+        }
+        let wrong="cautio-v1 1 ${sha("y")}\n$h\n"
+        put("$d/map",wrong)?
+        put("$d/a","x")?
+        assert (try recover("$d/map",sha(wrong),"$d/out",["$d/a"])).is_err()
+        assert !exists("$d/out")?
+        put("$d/map",row)?
+        assert (try verify_image("$d/map",sha(wrong),"$d/a")).is_err()
+        let _=recover("$d/map",sha(row),"$d/out",["$d/a"])?
+        assert read("$d/out")?=="x"
+    }
+}

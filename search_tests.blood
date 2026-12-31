@@ -7,11 +7,143 @@ test "cautio: controls in metadata cannot add columns, rows or terminal escapes"
     assert clean_field("Café 中文 🐈") == "Café 中文 🐈"
 }
 
+priv fn test_collection(path: str, id: str, title: str, url: str, added: str) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    std.sys.Fs.make_dir_all("$path/data")?
+    let db = bsqlite.Database.open_rw("$path/data/index.sqlite3")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE core_snapshot(id TEXT PRIMARY KEY, timestamp TEXT, title TEXT, url TEXT, added TEXT);
+        CREATE TABLE core_tag(id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE core_snapshot_tags(snapshot_id TEXT, tag_id INTEGER);")?
+    let _ = db.exec_params("INSERT INTO core_snapshot VALUES(?, '123', ?, ?, ?)",
+        [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(title), bsqlite.OwnedVal.text(url), bsqlite.OwnedVal.text(added)])?
+}
+
+test "cautio: default picker and search combine all available collections newest first" {
+    provide { DarwinAccess, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-collections")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let visit = "11111111111111111111111111111111"
+        let backup = "22222222222222222222222222222222"
+        let web = "33333333333333333333333333333333"
+        assert resolve_source(root)? is SourceMode.Folder { .. }
+        test_collection("$root/htu", visit, "Atlas visit", "file:///visit", "2026-01-03")?
+        assert resolve_source(root)? is SourceMode.ArchiveBox { .. }
+        assert search_in(root, "atlas", "all")? == "$visit\t123\tAtlas visit\tfile:///visit\n"
+        assert preview_text_in(root, visit, "")?.contains("file:///visit")
+        test_collection("$root/recovery", backup, "Atlas copy", "file:///copy", "2026-01-01")?
+        test_collection(root, web, "Atlas page", "https://example.org", "2026-01-02")?
+
+        let expected = "$visit\t123\tAtlas visit\tfile:///visit\n$web\t123\tAtlas page\thttps://example.org\n$backup\t123\tAtlas copy\tfile:///copy\n"
+        for query in ["", "atlas", "/at.as/"] {
+            assert search_in(root, query, "all")? == expected
+        }
+        assert search_in(root, "atlas", "history")? == "$visit\t123\tAtlas visit\tfile:///visit\n"
+        assert search_in(root, "atlas", "recovery")? == "$backup\t123\tAtlas copy\tfile:///copy\n"
+        let s = archive_picker_state(root, "all", "atlas")?
+        assert s.prompt == "All collections" && s.hint.contains("ArchiveBox + Recovery + History")
+        let memory = Vec.new_linear<bsqlite.Database>()
+        defer close_memory(move memory)
+        picker_run_search(mut s, mut memory)
+        assert s.rows.len() == 3 && s.rows[0].id == visit && s.rows[1].id == web && s.rows[2].id == backup
+        s.selected = 2
+        picker_sync_preview(mut s, mut memory)
+        assert s.prev_body.contains("Atlas copy") && s.prev_body.contains("file:///copy")
+    }
+}
+
+test "cautio: titles precede leading labels, including stacked history and paper IDs" {
+    assert title_first("[GitHub star · alex] org/project") == "org/project [GitHub star · alex]"
+    assert title_first("[HTU · 2026-01-01] [2401.01234v2] Title · arxiv.org") ==
+        "Title · arxiv.org [HTU · 2026-01-01] [2401.01234v2]"
+    assert title_first("[HTU · 2026-01-01] [Project] - Google Docs") == "[Project] - Google Docs [HTU · 2026-01-01]"
+    assert title_first("[HTU · 2026-01-01] - Canada.ca") == "- Canada.ca [HTU · 2026-01-01]"
+    assert archive_title("[Slack · alpha]\tNotes 🐈 [draft]\n中文", "file:///item") == "Notes 🐈 [draft] 中文 [Slack · alpha]"
+    for title in ["[Only a title]", "[] Untagged", "[Unclosed", "[a[b]c] name", "[x](url)", "Page [2026]"] {
+        assert title_first(title) == title
+    }
+}
+
+test "cautio: a searchable label follows the same title in the list and preview" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-labels")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let id = "33333333333333333333333333333333"
+        let title = "A long title that uses the entire row"
+        let tag = "[HTU · 2026-02-02]"
+        test_collection("$root/htu", id, "$tag $title", "file:///visit", "2026-02-02")?
+        let rows = search_in(root, "HTU", "all")?
+        assert rows == "$id\t123\t$title $tag\tfile:///visit\n"
+        let s = picker_state_new("all", PickerLabels { prompt: "ArchiveBox", hint: "hint" }, "HTU")
+        picker_apply_results(mut s, rows)
+        s.prev_body = preview_text_in(root, id, "HTU")?
+        assert s.prev_body.starts_with("$title $tag\n")
+        let u = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 96, 20)
+        picker_draw(mut u.grid, mut s, u.look)
+        assert terminal.verify_invariants(u.grid)
+        assert picker_test_row(u.grid, 4).contains("▸ $title")
+    }
+}
+
+test "cautio: X post titles put the tweet first without changing links or metadata matches" {
+    provide { DarwinAccess, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-posts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let id = "11111111111111111111111111111111"
+        let path = "$root/recovery/data/archive/123"
+        let url = "file://$path/index.html"
+        let raw = "[X post · alice] S012 · Café · the first words of a much longer post…"
+        test_collection("$root/recovery", id, raw, url, "2026-01-01")?
+        let label = "Café · the first words of a much longer post…  — @alice on X"
+        for query in ["", "S012", "alice", "/first.*words/"] {
+            assert search_in(root, query, "all")? == "$id\t123\t$label\t$url\n"
+        }
+        assert preview_text_in(root, id, "")?.starts_with("$label · S012\n")
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.write_atomic("$path/record.json", r#"{"kind":"xpost","account":"alice","title":"S012 · Café · the first words of a much longer post…","body":"Café · the first words of a much longer post\nwith a second line 🐈"}"#)?
+        // Only the matching local snapshot may supply the full body.
+        let other = ArchiveTitle { title: raw, url: url.clone() }
+        assert archive_preview_title("$root/recovery", "124", other) == "$label · S012"
+        other.url = "https://example.org"
+        assert archive_preview_title("$root/recovery", "123", other) == title_first(other.title)
+        let s = archive_picker_state(root, "all", "S012")?
+        let memory = Vec.new_linear<bsqlite.Database>()
+        defer close_memory(move memory)
+        picker_run_search(mut s, mut memory)
+        picker_sync_preview(mut s, mut memory)
+        assert s.rows.len() == 1 && s.rows[0].url == url
+        assert s.prev_body.starts_with("Café · the first words of a much longer post with a second line 🐈  — @alice on X · S012\n")
+        let u = terminal.Screen.new(terminal.Look { theme: .Dark, depth: .Truecolor }, 96, 20)
+        picker_draw(mut u.grid, mut s, u.look)
+        assert terminal.verify_invariants(u.grid)
+        assert picker_test_row(u.grid, 4).contains("Café · the first words of a much longer")
+        std.sys.Fs.write_atomic("$path/record.json", r#"{"kind":"xpost","account":"bob","title":"S012 · Café · the first words of a much longer post…","body":"wrong post"}"#)?
+        assert preview_text_in(root, id, "")?.starts_with("$label · S012\n")
+    }
+}
+
+test "cautio: X titles respect the source and fall back to ordinary labels without tweet text" {
+    let url = "https://x.com/alice/status/123"
+    let web = "Alice (@alice) on X: one\ttwo\nthree"
+    assert archive_title(web, url) == "one two three  — Alice (@alice) on X"
+    assert archive_title(web, "https://example.com/status/123") == clean_field(web)
+    let visit = "[HTU · 2026-01-01] Alice on X: \"one · two\" / X · x.com"
+    assert archive_title(visit, "file:///visit") == "one · two  — Alice on X"
+    assert archive_title("[HTU · 2026-01-01] Alice on X: \"part · x.com", "file:///visit") == "part…  — Alice on X"
+    assert archive_title("[X post · a] X002", "file:///copy") == "X002 [X post · a]"
+    assert archive_title("[X post · a] X002 · ", "file:///copy") == "X002 · [X post · a]"
+    assert archive_title("[X following · a] @b", "file:///copy") == "@b [X following · a]"
+    assert archive_title("Ordinary title", "file:///copy") == "Ordinary title"
+    assert archive_title("", url) == "(untitled)"
+}
+
 test "cautio: insert, change and remove a snapshot in a private generation" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+    provide { DarwinAccess, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("cautio-test")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let root = std.r#test.TempDir.path(tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
         let archive = "$root/data/archive"
         let dir = "$root/automation/search"
         let file = "$dir/text.sqlite3"
@@ -39,5 +171,52 @@ test "cautio: insert, change and remove a snapshot in a private generation" {
         assert previous(file)?.lookup("1") == .Some(456)
         write_changes(file, true, archive, empty, changes)?
         assert previous(file)?.len() == 0
+    }
+}
+
+test "security: snapshot paths, base URLs and terminal fields" {
+    for bad in ["", ".", "..", "../123", "1..2", "1/2", "x", "1#2", "1?2", "1\n", "1%2f2", "1.", ".1"] {
+        assert snapshot_url("https://example.org", bad) == ""
+    }
+    for bad in ["file:///tmp", "https://", "https://a@b", "http://a#b", "http://a/..", "http://a\n"] {
+        assert snapshot_url(bad, "123") == ""
+    }
+    assert snapshot_url("http://127.0.0.1:8000", "123.45") == "http://127.0.0.1:8000/archive/123.45/index.html"
+    assert snapshot_url("https://example.org/saved/", "9") == "https://example.org/saved/archive/9/index.html"
+    assert clean_field("a\u{202e}b\u{2069}c\u{85}d\u{2028}e\u{061c}f") == "a b c d e f"
+    assert clean_field("中文 العربية 🐈") == "中文 العربية 🐈"
+    assert human_size(9223372036854775807) == "8796093022207.9 MiB"
+    assert safe_relative("site/path with spaces.html")
+    for bad in ["/file", "../file", "a/../b", "./x", "x//y", "a\\b", "a\0b"] {
+        assert !safe_relative(bad)
+    }
+}
+
+test "security: only a unique matching local record can return its existing snapshot" {
+    provide { DarwinAccess, std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-selection")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        let id = "11111111111111111111111111111111"
+        let path = "$root/htu/data/archive/123"
+        let url = file_url("$path/index.html")
+        test_collection("$root/htu", id, "Visit", url, "2026")?
+        let s = archive_picker_state(root, "all", "visit")?
+        let memory = Vec.new_linear<bsqlite.Database>()
+        defer close_memory(move memory)
+        picker_run_search(mut s, mut memory)
+        assert picker_accept(mut s, root, mut memory).is_none()
+        std.sys.Fs.make_dir_all(path)?
+        std.sys.Fs.write_atomic("$path/index.html", "document")?
+        assert picker_accept(mut s, root, mut memory) == .Some(url.clone())
+        {
+            let db = bsqlite.Database.open_rw("$root/htu/data/index.sqlite3")?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("UPDATE core_snapshot SET url='file:///elsewhere'")?
+        }
+        assert picker_accept(mut s, root, mut memory).is_none() && s.status.contains("changed")
+        assert picker_accept(mut s, root, mut memory).is_none()
+        test_collection(root, id, "Visit", "https://example.org/", "2026")?
+        assert try { let _ = locate(root, id)?; false } catch { bsqlite.Error.Corrupt => true, e => fail e }
     }
 }

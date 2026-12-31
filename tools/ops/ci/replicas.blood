@@ -1,0 +1,44 @@
+namespace ops
+
+priv fn ci_rejection(dir:str,exe:str,move args:Vec<str>,reason:str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd=command(dir,exe,move args)
+    cmd.timeout_ns=45000000000
+    let r=std.sys.run_bytes(cmd,65536)?
+    need(!r.timed_out && !r.truncated && r.status is .Code {code:1} &&
+         (reason=="" || utf(r.stderr)?.contains(reason)),"unexpected ops rejection $reason")?
+}
+
+// Run the linked executable from an empty directory, using bare output names.
+// The receipt fixtures are incomplete by design. They must fail before a helper runs.
+priv fn replica_suite(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let d="$tmp/replicas"
+    mkdir(d)?
+    let data=repeated(65,1048576)
+    let first=sha(data)
+    std.sys.Fs.write("$d/first",data)?
+    for byte in std.bytes.of_str("tail") { data.push(byte) }
+    std.sys.Fs.write("$d/original",data)?
+    let table="cautio-v1 1048580 ${sha(data)}\n$first\n${sha("tail")}\n"
+    let key=sha(table)
+    need(run(d,exe,["seal","original","table"])?.trim()==key && read("$d/table")?==table,"incorrect sealed image")?
+    call(d,exe,["verify-image","table",key.clone(),"original"])?
+    ci_rejection(d,exe,["verify-image","table",sha("wrong"),"original"],"wrong manifest pin")?
+    ci_rejection(d,exe,["recover","table",key.clone(),"out","first"],"no valid copy of block 1")?
+    need(!exists("$d/out")?,"incomplete recovery published")?
+    data[0]=33
+    std.sys.Fs.write("$d/last",data)?
+    data[0]=65
+    let report=run(d,exe,["recover","table",key.clone(),"out","first","last"])?
+    need(report.trim()=="[1,1]" && safe("$d/out",1048580)?==data,"incorrect recovery")?
+    put("$d/out","keep")?
+    ci_rejection(d,exe,["recover","table",key.clone(),"out","original"],"")?
+    need(read("$d/out")?=="keep","recovery clobbered existing destination")?
+    mkdir("$d/receipt")?
+    let path="$d/receipt/SHA256SUMS"
+    put(path,"${sha("fixture")}  bin/openssl\n${sha("other")}  bin/openssl\n")?
+    ci_rejection(d,exe,["verify-runtime",d.clone()],"duplicate runtime path")?
+    remove(path)?
+    link("$d/original",path)?
+    ci_rejection(d,exe,["verify-runtime",d.clone()],"linked runtime manifest")?
+    emit("PASS ops image, recovery and runtime rejection checks")?
+}

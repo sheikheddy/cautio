@@ -1,0 +1,114 @@
+namespace ops
+priv const SAMPLE_PIN:str="6d7205ed0ec71c2ff9fd78b84d9ecd0084d67bd1ba543f5a5b8f629c2443c583"
+priv fn repeated(b:u8,n:u64)->Vec<u8> {
+    let bytes=Vec.with_capacity<u8>(n)
+    for _i in 0..n { bytes.push(b) }
+    bytes
+}
+priv fn calibration()->Vec<u8> {
+    let data=std.bytes.Bytes.new()
+    for b in [65u8,66u8,67u8] { data.push_bytes(repeated(b,BLOCK)) }
+    data.push_bytes("abc")
+    std.bytes.Bytes.into_vec(move data)
+}
+priv fn partial_data(data:Vec<u8>,slot:u64)->Vec<u8> {
+    if slot==1 { return data.slice(0,BLOCK) }
+    let copy=if slot==2 { data.slice(0,2*BLOCK) } else { data.clone() }
+    for i in 0..(if slot==2 {1u64} else {2*BLOCK}) { copy[i]=33 }
+    copy
+}
+priv fn reader_trial(tmp:str,out:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    mkdir(out)?
+    let data=calibration()
+    let table="$out/sample.manifest"
+    let release="$out/release"
+    std.sys.Fs.write("$out/sample.bin",data)?
+    put("$out/READ-FIRST.txt","Synthetic calibration data. One MiB each of A, B and C, then abc without newline. No real content or flight authorization.\n")?
+    put("$out/boot.placeholder","TEST ONLY. No hardware boot image was supplied.\n")?
+    let key=seal("$out/sample.bin",table)?
+    need(key==SAMPLE_PIN,"changed calibration pattern")?
+    let edition=ReaderManifest { path:table, key:key }
+    let binary=build_reader(tmp,edition,release)?
+    need(build_reader(tmp,edition,"$tmp/second")?==binary && read("$release/build.json")?==read("$tmp/second/build.json")?,"unreproducible build")?
+    let args:Vec<str>=["record",table.clone(),key.clone(),release.clone(),"$out/boot.placeholder","$out/READ-FIRST.txt","$out/demo.record"]
+    let anchor=record_reader(args)?
+    let results=Vec.new<str>()
+    for name in ["intact","only_last_survives","disjoint_damage","minority_correct","nonregular_slots",
+        "all_lost","same_block_lost","oversized","nonregular_only","different_edition"] {
+        let dir="${abs(tmp)?}/$name"
+        mkdir(dir)?
+        copy("$release/reader","$dir/reader")?
+        tool(".","/bin/chmod",["555","$dir","$dir/reader"])?
+        tool(".","/bin/chmod",["755",dir.clone()])?
+        put("$dir/sample.manifest","untrusted table\n")?
+        for i in 1..4 {
+            let target="$dir/replica-$i.bin"
+            if name=="all_lost" || (name=="only_last_survives" && i!=3) || (name=="nonregular_only" && i==1) { continue }
+            if name.starts_with("nonregular") && i>1 {
+                if i==2 { tool(dir,"/bin/ln",["-s","replica-1.bin",target.clone()])? }
+                else { call(dir,"mkfifo",[target.clone()])?; tool(dir,"/bin/chmod",["444",target.clone()])? }
+                continue
+            }
+            let bytes=data.clone()
+            if name=="same_block_lost" { bytes=data.slice(0,data.len()-1) }
+            if name=="disjoint_damage" { bytes=partial_data(data,i) }
+            if name=="minority_correct" && i!=3 { bytes[data.len()-1]=33 }
+            if name=="oversized" { bytes.push(33) }
+            if name=="different_edition" {
+                for j in 0..BLOCK { bytes[j]=66; bytes[j+BLOCK]=65 }
+            }
+            std.sys.Fs.write(target,bytes)?
+            tool(dir,"/bin/chmod",["444",target.clone()])?
+        }
+        let cmd=command(".","docker",["run","--rm","--pull=never","--platform","linux/arm/v7","--network","none","--read-only",
+            "--cap-drop","ALL","--security-opt","no-new-privileges","--memory","128m","--pids-limit","8","--cpus","1","--user","65534:65534",
+            "-e","QEMU_CPU=cortex-a9","-w","/media","-v","$dir:/media:ro","--entrypoint","/media/reader",ALPINE])
+        cmd.timeout_ns=60000000000
+        let r=std.sys.run_bytes(cmd,data.len()+1)?
+        let success=results.len()<5
+        let code=if success {0i32} else {1i32}
+        need(!r.timed_out && !r.truncated && (if success { r.status is .Code {code:0} && r.stdout==data } else { r.status is .Code {code:1} && r.stdout.is_empty() }),"$name ${std.text.from_utf8(r.stderr)??""} ${r.stdout.len()}")?
+        if success {
+            std.sys.Fs.write("$tmp/transfer",r.stdout)?
+            verify_image(table,key,"$tmp/transfer")?
+            let _=recover(table,key,"$tmp/verified-$name",["$tmp/transfer"])?
+        }
+        results.push("\"$name\":{\"exit\":$code,\"output_bytes\":${r.stdout.len()}}")
+        emit("PASS $name")?
+    }
+    args.push(anchor.clone())
+    let _=record_reader(args)?
+    put("$out/results.json","{\"scope\":\"synthetic ARMv7 emulation only\",\"base\":\"$ALPINE\",\"manifest_sha256\":\"$key\",\"reader_sha256\":\"$binary\",\"demo_record_sha256\":\"$anchor\",\"tests\":{${std.text.join(results,",")}}}\n")?
+    emit("Reader $binary\nRecord $anchor")?
+}
+@derive(Copy)
+priv struct TrialEdition { trial:view str, key:view str }
+priv fn handoff(tmp:str,edition:TrialEdition,dest:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let trial=edition.trial
+    let key=edition.key
+    let data=calibration()
+    need(key==SAMPLE_PIN && safe("$trial/sample.bin",data.len())?==data,"synthetic images only")?
+    verify_image("$trial/sample.manifest",key,"$trial/sample.bin")?
+    copy("$trial/sample.manifest","$tmp/sample.manifest")?
+    pin("$tmp/sample.manifest",key)?
+    copy("satellite/COLD-RESTORE.txt","$tmp/START.txt")?
+    copy("LICENSE","$tmp/LICENSE")?
+    copy("tools/ops/satellite/preserve.blood","$tmp/preserve.blood")?
+    copy("satellite/restore/main.blood.in","$tmp/main.blood")?
+    copy("satellite/restore/package.blood.in","$tmp/package.blood")?
+    for i in 1..4 {
+        let name=if i==1 {"a"} else if i==2 {"b"} else {"c"}
+        std.sys.Fs.write("$tmp/$name.bin",partial_data(data,i))?
+    }
+    let names:Vec<str>=["LICENSE","START.txt","a.bin","b.bin","c.bin","main.blood","package.blood","preserve.blood","sample.manifest"]
+    let zip:Vec<str>=["-9","-X","-q","kit.zip"]
+    for n in names {
+        tool(tmp,"/bin/chmod",["600",n.clone()])?
+        let _=isolated(tmp,"/usr/bin/touch",["-t","198001010000",n.clone()],["TZ=UTC"])?
+        zip.push(n.clone())
+    }
+    let _=isolated(tmp,"/usr/bin/zip",move zip,["TZ=UTC"])?
+    let blob=safe("$tmp/kit.zip",2000000)?
+    publish_bytes(dest,blob)?
+    emit(sha(blob))?
+}

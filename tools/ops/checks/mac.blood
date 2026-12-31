@@ -1,0 +1,241 @@
+namespace ops
+priv fn fixture_dispatch(path:str,a:Vec<str>)->bool needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    let base=std.path.parent(path)??""
+    if path=="$base/verify-only" && exists("$base/fixture-only")? {
+        if a.len()<2 || a[0]!="cms" || a[1]!="-verify" {
+            put("$base/unexpected","non-verification call")?
+            fail reject("expected CMS verification only")
+        }
+        let result=run(".",read("$base/fixture-only")?,a.clone())?
+        // Change only a deliberately enrolled disposable fixture after verification.
+        for name in ["HEAD","signer.pem"] {
+            if exists("$base/change-$name")? {
+                let target=one("$base/trust",name)?
+                need(sha(safe(target,16384)?)==read("$base/change-$name")?,"fixture changed")?
+                put(target,"changed fixture\n")?
+            }
+        }
+        std.sys.Stdio.write_out(result)?
+        return true
+    }
+    if path=="$base/test-validator" && exists("$base/fixture-only")? {
+        put("$base/invoked","ok")?
+        let result=run(".",read("$base/fixture-only")?,a.clone())?
+        let file=""
+        if a.len()>=2 && a[0]=="cms" && a[1]=="-verify" {
+            for i in 1..a.len() {
+                if a[i-1]=="-in" && a[i].ends_with("/entry.p7m") {
+                    let dir=std.path.parent(a[i])??""
+                    if exists("$dir/content")? {file=a[i].clone()}
+                }
+            }
+        }
+        if a.contains("--crjson") && a.contains("signed.svg") && exists("offline.json")? {
+            if exists("$base/wrong-range")? {
+                let edited=result.replace("\"start\": ","\"start\": 1")
+                need(edited!=result,"no exclusion in validator output")?
+                put("$base/report-changed","yes")?
+                std.sys.Stdio.write_out(edited)?
+                return true
+            }
+            if exists("$base/omit-binding")? {
+                // Keep all validation events and the signed file unchanged. Only
+                // the referenced assertion is missing from the validator report.
+                let edited=result.replace("\"c2pa.hash.data\"","\"missing-binding\"")
+                need(edited!=result,"no data assertion in validator output")?
+                put("$base/report-changed","yes")?
+                std.sys.Stdio.write_out(edited)?
+                return true
+            }
+            file="signed.svg"
+        }
+        if file!="" {
+            let data=safe(file,1048576)?
+            data.push(33)
+            std.sys.Fs.write(file,data)?
+            put("$base/changed","fixture")?
+        }
+        std.sys.Stdio.write_out(result)?
+        return true
+    }
+    if path=="$base/cautio-fixture-pdf" {
+        need(env("CAUTIO_TEST_SECRET")=="" && a.len()>=4 && a[3]=="input.pdf" && exists("input.pdf")?,"PDF helper isolation")?
+        put("$base/invoked","ok")?
+        emit("spruce fixturetext")?
+        return true
+    }
+    if path=="$base/sign" && exists("$base/fixture-only")? {
+        need(a.len()>=4 && a[2]=="--alg" && a[3]=="es384" && env("C2PA_PRIVATE_KEY")=="","signer isolation")?
+        let previous=if exists("$base/calls")? {read("$base/calls")?} else {""}
+        put("$base/calls","${previous}called\n")?
+        let cmd=command(base,read("$base/fixture-only")?,["dgst","-sha384","-sign","leaf.key","-passin","file:password"])
+        let msg=std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut msg)?>0 { need(msg.len()<=65536,"oversized input")? }
+        need(msg.len()>0,"empty signer input")?
+        cmd.timeout_ns=0
+        let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Inherit,own_group:true,reset_sigpipe:true})?
+        defer std.sys.IoChild.abort(move child)
+        child.write_all(std.bytes.Bytes.into_vec(move msg))?
+        child.close_stdin()
+        let sig=std.bytes.Bytes.new()
+        while child.read_stdout_within(mut sig,15000000000)?>0 { need(sig.len()<=128,"oversized signature")? }
+        need(child.wait_within(15000000000)? is .Some(.Code {code:0}) && sig.len()>0,"fixture signer")?
+        std.sys.Stdio.write_out(std.bytes.Bytes.into_vec(move sig))?
+        return true
+    }
+    false
+}
+priv fn memory_checks(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    let m=sample(tmp,"memory",exe)?
+    let helper="${m.dir}/cautio-fixture-pdf"
+    double_at(helper)?
+    put("${m.root}/sample.txt","private marker")?
+    put("${m.root}/manual.pdf","%PDF-1.4\n")?
+    m.env.insert("CAUTIO_MEMORY_ONLY","1")
+    m.env.insert("CAUTIO_LOG_QUERIES","1")
+    m.env.insert("CAUTIO_CACHE_DIR","invalid")
+    m.env.insert("CAUTIO_PDFTOTEXT",helper.clone())
+    let hits=cli(m,["search","private marker"])?
+    need(hits.contains("sample.txt") && hits==cli(m,["search","-r","private.*marker"])?,"memory search")?
+    need(cli(m,["preview",hits.split("\t")[0].clone(),"marker"])?.contains("private marker"),"memory preview")?
+    let pdf=cli(m,["search","manual"])?
+    need(cli(m,["preview",pdf.split("\t")[0].clone()])?.contains("skipped") && !exists("${m.dir}/invoked")?,"memory PDF")?
+    for op in ["index","init","check","stats"] { refuse(m,[op.clone()])? }
+    m.env.insert("CAUTIO_MEMORY_ONLY","yes")
+    refuse(m,["search","marker"])?
+    m.env.insert("CAUTIO_MEMORY_ONLY","1")
+    let _=archive_case(m)?
+    refuse(m,["search","title"])?
+    need(!exists(m.cache)? && !exists("${m.root}/.cautio-local")?,"memory data written")?
+    let c=sample(tmp,"isolation",exe)?
+    c.env.insert("PATH",".:${c.dir}")
+    c.env.insert("CAUTIO_TEST_SECRET","private")
+    let pdf_tool="${c.dir}/cautio-fixture-pdf"
+    double_at(pdf_tool)?
+    link(pdf_tool,"${c.dir}/pdftotext")?
+    put("${c.root}/sample.pdf","%PDF-1.4\n")?
+    let _=cli(c,["search","fixturetext"])?
+    need(!exists("${c.dir}/invoked")?,"untrusted PATH")?
+    c.env.insert("CAUTIO_PDFTOTEXT",pdf_tool)
+    put("${c.root}/second.pdf","%PDF-1.4\n")?
+    need(cli(c,["search","fixturetext"])?.contains("second.pdf"),"helper isolation")?
+    c.env.insert("CAUTIO_OPENSSL","relative")
+    refuse(c,["check","--init-log","${c.dir}/log"])?
+    emit("PASS memory-only mode and isolated helper selection")?
+}
+priv fn acl(path:str,rule:str) needs { std.sys.Process } fails { std.sys.IoError } { call(".","/bin/chmod",["+a","everyone $rule",path.clone()])? }
+priv fn clear_acl(path:str) needs { std.sys.Process } fails { std.sys.IoError } { perms(path,"-N")? }
+priv fn hardened(exe:str) needs { std.sys.Process } fails { std.sys.IoError } {
+    tool(".","/usr/bin/codesign",["--verify","--strict","--all-architectures",exe.clone()])?
+    let r=std.sys.run_bytes(command(".","/usr/bin/codesign",["-dvv","--entitlements","-","--xml",exe.clone()]),65536)?
+    need(r.status is .Code {code:0} && r.stdout.is_empty() && utf(r.stderr)?.contains("flags=") && (utf(r.stderr)?.contains(",runtime)") || utf(r.stderr)?.contains("(runtime)")),"expected a hardened build without entitlements")?
+}
+priv fn mac_checks(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    mac()?
+    hardened(exe)?
+    for name in ["index","directory","inherited","mixed","trust","relocated","openssl","pdf"] {
+        let c=sample(tmp,"acl-$name",exe)?
+        let d=c.dir
+        put("${c.root}/example.txt","sequoia")?
+        if name=="inherited" {
+            mkdir(c.cache)?
+            acl(c.cache,"allow read,file_inherit,directory_inherit")?
+            defer clear_acl(c.cache)?
+            refuse(c,["index"])?
+            need(std.sys.Fs.list(c.cache)?.is_empty(),"unexpected files")?
+            continue
+        }
+        if name=="relocated" {
+            copy(exe,"$d/copied cli")?
+            perms("$d/copied cli","700")?
+            c.exe="$d/copied cli"
+            mkdir("$d/empty")?
+            c.dir="$d/empty"
+            for term in ["sequoia","redwood"] {
+                put("${c.root}/example.txt",term)?
+                need(cli(c,["search",term.clone()])?.contains("example.txt") && std.sys.Fs.list(c.dir)?.is_empty(),"relocation")?
+            }
+            continue
+        }
+        need(cli(c,["search","sequoia"])?.contains("example.txt"),"missing fixture")?
+        let idx=one(c.cache,"text.sqlite3")?
+        let saved=sha(std.sys.Fs.read(idx)?)
+        if name=="index" || name=="mixed" {
+            defer clear_acl(idx)?
+            if name=="mixed" {
+                acl(idx,"deny delete")?
+                need(cli(c,["search","sequoia"])?.contains("example.txt"),"deny-only ACL")?
+            }
+            acl(idx,"allow read")?
+            refuse(c,["search","sequoia"])?
+            pin(idx,saved)?
+        } else if name=="directory" {
+            let dir=std.path.parent(idx)??""
+            acl(dir,"allow list,search")?
+            defer clear_acl(dir)?
+            refuse(c,["index"])?
+        } else if name=="trust" {
+            mkdir("$d/.cautio-trust")?
+            acl("$d/.cautio-trust","allow list,search")?
+            defer clear_acl("$d/.cautio-trust")?
+            c.env.insert("CAUTIO_OPENSSL","/usr/bin/false")
+            refuse(c,["check","--init-log","$d/log"])?
+            need(!exists("$d/log")? && std.sys.Fs.list("$d/.cautio-trust")?.is_empty(),"trust ACL")?
+        } else {
+            let helper="$d/cautio-fixture-pdf"
+            double_at(helper)?
+            if name=="openssl" {
+                acl(helper,"allow append")?
+                defer clear_acl(helper)?
+                c.env.insert("CAUTIO_OPENSSL",helper.clone())
+                refuse(c,["check","--init-log","$d/log"])?
+                need(!exists("$d/log")? && !exists("$d/invoked")?,"openssl ACL")?
+                continue
+            }
+            c.env.insert("CAUTIO_PDFTOTEXT",helper.clone())
+            let n=0u64
+            for rule in ["deny delete","allow read","allow execute","allow readattr,readextattr,readsecurity","allow read,execute","allow write","allow append","allow read,write","allow writeattr","allow writeextattr","allow writesecurity","allow chown","allow delete"] {
+                put("${c.root}/doc$n.pdf","%PDF-1.4\n")?
+                acl(helper,rule)?
+                defer clear_acl(helper)?
+                need((std.sys.Fs.stat(helper)?.mode&511)==448,"mode changed")?
+                let result=cli(c,["search","spruce"])?
+                need(result.contains("doc$n.pdf")== (n<5) && exists("$d/invoked")?==(n<5),"helper ACL $rule")?
+                if n<5 { remove("$d/invoked")? }
+                n+=1
+            }
+        }
+    }
+    emit("PASS hardened runtime, 8 macOS file and helper scenarios including 13 PDF ACLs")?
+}
+priv fn build_mac(tmp:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    mac()?
+    for dir in ["build","build/macos"] {
+        if !exists(dir)? { mkdir(dir)? }
+        need(std.sys.Fs.stat(dir)?.kind is .Dir,"linked build path")?
+    }
+    let stage=std.r#test.TempDir.new_in("build/macos",".stage")?
+    defer std.r#test.TempDir.close_quiet(move stage)
+    let bin="${abs(std.r#test.TempDir.path(stage))?}/cautio"
+    call(".","blood",["build","cautio.main","--release","--opt=3","--lto=full","-o",bin.clone()])?
+    tool(".","/usr/bin/codesign",["--force","--sign","-","--options","runtime","--timestamp=none","--identifier","com.github.sheikheddy.cautio",bin.clone()])?
+    mac_checks(tmp,bin)?
+    call(".","/bin/mv",["-f",bin,"build/macos/"])?
+}
+
+// Exercise the same fallible defer on a missing fixture, without touching a real ACL.
+priv fn cleanup_probe(path:str,primary:bool) needs { std.sys.Process } fails { std.sys.IoError } {
+    defer clear_acl(path)?
+    need(!primary,"primary failure")?
+}
+
+test "deferred ACL errors fail success and preserve primary failures" {
+    provide { std.sys.Host } {
+        let d=std.r#test.TempDir.with_prefix("cleanup")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let missing="${std.r#test.TempDir.path(d)}/absent"
+        assert (try cleanup_probe(missing,false)).is_err()
+        let .Err(err)=try cleanup_probe(missing,true) else { fail reject("lost primary error") }
+        assert err.path=="primary failure"
+    }
+}

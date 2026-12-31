@@ -1,0 +1,32 @@
+Cautio on OPS-SAT PRETTY | @NAME@
+@STATUS@
+Profile: scan
+Require an independently trusted upload digest, protected input files and
+exp UID 1024. Check the operator's exit record and matching summary metrics.
+Contact: ali@abdur-raheem.com
+Source: https://github.com/sheikheddy/cautio (satellite/)
+
+Run ./run once, in the foreground, as exp from the unpacked home directory.
+No parameters, location, attitude, sensor input or specific orbit required.
+The launcher verifies the package then replaces itself with a single-threaded
+static Linux armv7 hard-float executable. SIGTERM stops the run. A missing
+final status or a nonzero exit is incomplete and must not be counted as a pass.
+
+Cautio creates 16,384 simulated SEPP temperature and GNSS records in memory.
+All values and thresholds are fictional. It checks the last 500 bytes, then
+searches backward for the latest warning and returns whole records leading
+up to that warning. The experiment uses no index, network, device access,
+privileged operations, installs, external runtimes or background jobs.
+
+Allow up to 240 seconds. Setup must finish within 30 s to launch. Limits
+are 210 s wall time for the executable, 180 CPU seconds and 128 MiB address
+space. It can use one full core. Measure actual duration on FlatSat.
+Storage under 15 MB unpacked. The launcher uses BusyBox utilities and
+replaces only the following files on repeat runs.
+  toGround/run-info.txt   UTC, host, user, SHA-256, cumulative row times and exit
+  toGround/summary.txt    synthetic event reply, checks, wall/CPU time, RSS
+  toGround/stderr.txt     expected empty
+Expected downlink under 4 KiB, hard limit 64 KiB per output. No warnings
+expected on stderr. Require zero tail hits, records 9338-9344 in a 498-byte
+JSON array, result=pass and exit status 0. The 500-byte experiment budget
+applies to the JSON array only. SHA256SUMS also covers this note.

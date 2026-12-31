@@ -1,0 +1,61 @@
+namespace ops
+// Supplemental SDK validation, in isolation from Cautio's clock and signing code.
+priv fn instant(text:str)->str fails {std.sys.IoError} {
+    let s=text.replace("t","T").replace("z","Z")
+    need(s.len()>=20 && std.text.is_ascii(s) && s[10..11]=="T","RFC 3339 instant required")?
+    let end=if s.ends_with("Z") {s.len()-1} else {s.len()-6}
+    need(end>=19 && (end==19 || (end>=21 && end<=29 && s[19..20]=="." && digits(s[20..end]))),"invalid fractional seconds")?
+    let .Ok(t)=try std.time.parse_rfc3339(s) else {fail reject("RFC 3339 instant required")}
+    let utc=std.time.format_rfc3339(t)
+    let frac=if end==19 {"000000000"} else {"${s[20..end]}000000000"}
+    "${utc[0..19].clone().replace("T"," ")}.${frac[0..9].clone()}"
+}
+priv fn anchors(kind:str,path:str,key:str)->str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes=safe(path,4194304)?
+    need(key=="" || sha(bytes)==key,"trust list pin $path")?
+    let pem=utf(bytes)?
+    need(pem.contains("-----BEGIN CERTIFICATE-----") && !pem.contains("PRIVATE KEY"),"expected public trust list")?
+    "{\"trust_kind\":\"$kind\",\"trust_anchors\":${quote(pem)}}"
+}
+priv fn settings(dir:str,signers:str,tsas:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$dir/settings.json","{\"core\":{\"allowed_network_hosts\":[]},\"trust\":{\"anchors\":[$signers,$tsas]},\"verify\":{\"verify_trust\":true,\"verify_timestamp_trust\":true,\"verify_after_reading\":true,\"remote_manifest_fetch\":false,\"ocsp_fetch\":false}}")?
+}
+priv fn inspect_svg(dir:str,file:str,extra:Vec<str>)->str needs { std.sys.Process,std.sys.Fs,std.sys.Env } fails { std.sys.IoError } {
+    need(file.lower().ends_with(".svg"),"expected SVG")?
+    let svg=safe(file,262144)?
+    std.sys.Fs.write("$dir/sample.svg",svg)?
+    let cmd=command(dir,executable("CAUTIO_C2PATOOL","c2patool")?,["--settings","settings.json","--crjson","sample.svg"])
+    let vars:Vec<str>=["PATH=${env("PATH")}","HOME=$dir","TZ=UTC"]
+    for v in extra {vars.push(v.clone())}
+    cmd.env=.Some(move vars)
+    cmd.timeout_ns=30000000000
+    output(cmd,true)?
+}
+priv fn validate_time(dir:str,a:Vec<str>) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    let when=instant(a[4])?
+    let lib=abs(a[5])?
+    settings(dir,anchors("manifest",a[2],"")?,anchors("tsa",a[3],"")?)?
+    // libfaketime truncates a floating-point fraction. Use half a nanosecond
+    // of padding and independently require the exact nanosecond in the report.
+    let extra:Vec<str>=["FAKETIME=${when}5","FAKETIME_DONT_FAKE_MONOTONIC=1"]
+    if std.os.target() is .MacOs {
+        extra.push("DYLD_INSERT_LIBRARIES=$lib")
+        extra.push("DYLD_FORCE_FLAT_NAMESPACE=1")
+    } else { extra.push("LD_PRELOAD=$lib") }
+    let data=inspect_svg(dir,a[1],extra)?
+    let manifests=document(data)?.field("manifests")?
+    let found=false
+    while manifests.next_elem()? is .Some(m) {
+        need(instant(field(m.field("validationResults")?,"validationTime")?)?==when,"wrong validation time")?
+        found=true
+    }
+    need(found,"empty report")?
+    std.sys.Stdio.write_out(data)?
+}
+test "validation time preserves the exact instant and requires an offset" {
+    assert instant("2026-01-01t01:00:00.123456789+02:00")?=="2025-12-31 23:00:00.123456789"
+    assert instant("2026-01-01T01:00:00.1z")?=="2026-01-01 01:00:00.100000000"
+    for t in ["","2026-01-0éT01:02:03Z","2026-01-01T01:02:0é.1Z","2026-01-01T01:02:03","2026-01-01T01:02:03.1234567890Z","2026-01-01T00:00:00+01:61"] {
+        assert !(try instant(t)).is_ok()
+    }
+}

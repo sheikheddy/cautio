@@ -1,0 +1,32 @@
+namespace signer
+test "PEM parser refuses unrelated trailing bytes" {
+    let cert = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"
+    assert der(std.bytes.of_str("$cert$cert"))?.len() == 3
+    assert (try der(std.bytes.of_str("${cert}trailing text"))).is_err()
+    assert (try der(std.bytes.of_str("${cert}-----BEGIN CERTIFICATE-----\nAQID"))).is_err()
+}
+
+test "chain framing accepts CRLF and rejects incomplete or mixed input" {
+    let cert = "-----BEGIN CERTIFICATE-----\r\nAQID\r\n-----END CERTIFICATE-----\r\n"
+    let leaf = der(std.bytes.of_str(cert))?
+    assert leaf.len()==3 && leaf[0]==1 && leaf[2]==3
+    for extra in ["unexpected", "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
+                  "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----",
+                  "-----BEGIN OTHER-----\nAQID\n-----END OTHER-----"] {
+        assert (try der(std.bytes.of_str("$cert$extra"))).is_err()
+    }
+}
+
+test "signer refuses empty or multiply linked chain files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("signer-input")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let name = "${std.r#test.TempDir.path(tmp)}/data"
+        std.sys.Fs.write(name, [])?
+        assert (try chain(name)).is_err()
+        std.sys.Fs.write(name, std.bytes.of_str("public"))?
+        assert chain(name)?.len()==6
+        std.sys.Fs.link_os(std.path.OsPath.from_str(name), std.path.OsPath.from_str("$name-alias"))?
+        assert (try chain(name)).is_err()
+    }
+}

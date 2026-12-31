@@ -1,0 +1,70 @@
+namespace cautio
+
+// Keep the original recovery, capture and visit titles for matching.
+priv struct XPost { text: str, author: str, code: str = "" }
+
+priv fn x_post(title: str, url: str) -> Option<XPost> {
+    let prefix = "[X post · "
+    if url.starts_with("file:///") && title.starts_with(prefix) {
+        let .Ok(end) = try title.find_from("] ", prefix.len()) else { return .None }
+        let .Ok(sep) = try title.find_from(" · ", end + 2) else { return .None }
+        let account = title[prefix.len()..end].trim()
+        let code = title[(end + 2)..sep].trim()
+        let text = title[(sep + " · ".len())..title.len()].trim()
+        if account == "" || code == "" || text == "" { return .None }
+        let author = if account.starts_with("@") { account } else { "@$account" }
+        return .Some(XPost { text, author, code })
+    }
+    if url.starts_with("https://x.com/") && url.contains("/status/") {
+        let marker = ") on X: "
+        let .Ok(sep) = try title.find(marker) else { return .None }
+        let author = title[0..(sep + 1)]
+        let text = title[(sep + marker.len())..title.len()].trim()
+        if author.contains("(@") && text != "" {
+            return .Some(XPost { text, author: author.clone() })
+        }
+    }
+    let host = " · x.com"
+    if url.starts_with("file:///") && title.starts_with("[HTU · ") && title.ends_with(host) {
+        let .Ok(end) = try title.find("] ") else { return .None }
+        let marker = " on X: \""
+        let .Ok(sep) = try title.find_from(marker, end + 2) else { return .None }
+        let author = title[(end + 2)..sep].trim()
+        let quote = "\" / X"
+        let stop = title.len() - host.len()
+        let complete = title[0..stop].ends_with(quote)
+        if complete { stop -= quote.len() }
+        let start = sep + marker.len()
+        if author == "" || start >= stop { return .None }
+        let text = title[start..stop].trim()
+        if text != "" { return .Some(XPost { text: if complete { text } else { "$text…" }, author }) }
+    }
+    .None
+}
+
+priv fn x_title(text: str, author: str) -> str {
+    "$text  — $author on X"
+}
+
+priv fn is_x_title(title: str) -> bool {
+    title.ends_with(" on X") && title.contains("  — ")
+}
+
+// Read only the selected local record. The title's excerpt is clipped at 86
+// characters and the indexed text mixes the post with links and review notes.
+priv fn recovery_post_body(root: str, stamp: str, title: str) -> str needs { std.os.Libc, std.sys.Fs } {
+    if !snapshot_stamp(stamp) { return "" }
+    (try {
+        let file = regular_path(std.sys.Fs.resolve(root)?, "data/archive/$stamp/record.json")?
+        if file == "" { return "" }
+        let doc = std.json.Doc.parse(std.text.from_utf8_slice(prefix(file, 262144)?)?)?
+        let record = doc.root()
+        let .Some(kind) = record.get("kind") else { return "" }
+        let .Some(account) = record.get("account") else { return "" }
+        let .Some(subject) = record.get("title") else { return "" }
+        let .Some(body) = record.get("body") else { return "" }
+        if kind.as_str().unwrap_or("") != "xpost" ||
+            "[X post · ${account.as_str().unwrap_or("")}] ${subject.as_str().unwrap_or("")}" != title { return "" }
+        normalize(clean_field(body.as_str().unwrap_or("")))
+    }).ok() ?? ""
+}

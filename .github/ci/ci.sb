@@ -1,0 +1,6 @@
+(version 1)
+(allow default)
+(deny network*)
+(deny process-exec (regex #"/(openssl|c2patool|security|ssh|ssh-keygen|KeychainSigner|ci-signer)$"))
+(deny file-write* (subpath (param "CHECKOUT")) (subpath (param "REAL_HOME")))
+(allow file-write* (subpath (param "SCRATCH")))

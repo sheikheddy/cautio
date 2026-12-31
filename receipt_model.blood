@@ -1,0 +1,110 @@
+namespace cautio
+// Independent model of the exact (code, URL) obligations. Exercise the actual
+// report parser with every order, every omission, every replacement and every
+// single insertion. At each prefix check the remaining obligations directly.
+priv fn case_event(n:u64)->str {
+    let codes:Vec<str>=["claimSignature.validated","claimSignature.insideValidity","assertion.hashedURI.match",
+        "assertion.dataHash.match","signingCredential.trusted","other","signingCredential.untrusted"]
+    let prefix="self#jumbf=/c2pa/urn:c2pa:example/"
+    let urls:Vec<str>=["${prefix}c2pa.signature","${prefix}c2pa.assertions/c2pa.actions.v2","${prefix}c2pa.assertions/c2pa.hash.data","other"]
+    "{\"code\":\"${codes[n/4]}\",\"url\":\"${urls[n%4]}\"}"
+}
+priv fn synthetic(mode:ReceiptMode,events:Vec<u64>,failure:str)->str {
+    let rows=Vec.new<str>()
+    for id in events {rows.push(case_event(id))}
+    let report=r#"{"manifests":[{"label":"urn:c2pa:example",
+        "signature":{"algorithm":"ALG","certificateInfo":{"subject":{"O":"C2PA Test Signing Cert","CN":"Cautio"}}},
+        "claim.v2":{"alg":"sha256","dc:title":"TITLE","signature":"self#jumbf=/c2pa/urn:c2pa:example/c2pa.signature","claim_generator_info":{"name":"Cautio","specVersion":"2.4"},
+            "created_assertions":[{"url":"self#jumbf=c2pa.assertions/c2pa.actions.v2","hash":"b64'Kw3N1AAWCWuFLZ1bed4q1XAkncjk1Ovk+kq4HiqprzU='"},{"url":"self#jumbf=c2pa.assertions/c2pa.hash.data","hash":"b64'gPcK/u88qldkb9IK+5W+nD8sA9OOCRkG3jGDiBPcwi4='"}]},
+        "assertions":{"c2pa.hash.data":{"alg":"sha256","hash":"b64'7XACtDnprIRfIjV9giusFERzD722AW0+yUMil7nsn3M='"},"c2pa.actions.v2":{"allActionsIncluded":true,"actions":[
+            {"action":"c2pa.created","digitalSourceType":"http://cv.iptc.org/newscodes/digitalsourcetype/dataDrivenMedia"}]}},
+        "validationResults":{"failure":[FAIL],"success":[SUCCESS]}}]}"#
+    report.replace("TITLE",receipt_title(mode)).replace("ALG",if mode is .PublicTest {"es256"} else {"es384"})
+        .replace("SUCCESS",std.text.join(rows,",")).replace("FAIL",failure)
+}
+test "receipt model requires both created assertions and the referenced data binding" {
+    let report=synthetic(.PublicTest,[0,4,9,10,14],case_event(24))
+    let data=r#"{"url":"self#jumbf=c2pa.assertions/c2pa.hash.data","hash":"b64'gPcK/u88qldkb9IK+5W+nD8sA9OOCRkG3jGDiBPcwi4='"}"#
+    let action=r#"{"url":"self#jumbf=c2pa.assertions/c2pa.actions.v2","hash":"b64'Kw3N1AAWCWuFLZ1bed4q1XAkncjk1Ovk+kq4HiqprzU='"}"#
+    let reverse=report.replace("$action,$data","$data,$action")
+    assert report!=reverse && receipt_report(reverse,.PublicTest)?
+    for bad in [report.replace(",$data",""), report.replace("$action,",""), report.replace(data,action), report.replace(action,data),
+                report.replace(data,"$data,$action"), report.replace("=c2pa.assertions/", "=foreign/"),
+                report.replace("created_assertions","missing"), report.replace("b64'gPcK/u88qldkb9IK+5W+nD8sA9OOCRkG3jGDiBPcwi4='",""), report.replace("b64'7XACtDnprIRfIjV9giusFERzD722AW0+yUMil7nsn3M='",""),
+                report.replace(r#""c2pa.hash.data":{"alg":"sha256","hash":"b64'7XACtDnprIRfIjV9giusFERzD722AW0+yUMil7nsn3M='"},"#,"")] {
+        assert bad!=report && !((try receipt_report(bad,.PublicTest)).ok() ?? false)
+    }
+}
+priv fn check_permutations(mode:ReceiptMode,all:Vec<u64>,failure:str,mut prefix:Vec<u64>)->u64 fails {std.json.Bad,std.NotFound} {
+    if prefix.len()==all.len() { return if receipt_report(synthetic(mode,prefix,failure),mode)? {1} else {0} }
+    let count=0u64
+    for id in all {
+        if prefix.contains(id) {continue}
+        prefix.push(id)
+        count+=check_permutations(mode,all,failure,mut prefix)?
+        let _=prefix.pop()?
+    }
+    count
+}
+test "receipt model verifies all 1560 success orders and rejects malformed reports" {
+    for mode in [ReceiptMode.PublicTest,ReceiptMode.IssuerTest,ReceiptMode.Issuer] {
+        let good:Vec<u64>=[0,4,9,10,14]
+        if !(mode is .PublicTest) {good.push(16)}
+        let known=case_event(24)
+        let failure=if mode is .PublicTest {known.clone()} else {""}
+        let prefix=Vec.new<u64>()
+        assert check_permutations(mode,good,failure,mut prefix)?==(if mode is .PublicTest {120u64} else {720u64})
+        for i in 0..good.len()+1 {
+            let without=Vec.new<u64>()
+            for j in 0..good.len() {if j!=i {without.push(good[j])}}
+            if i<good.len() {assert !receipt_report(synthetic(mode,without,failure),mode)?}
+            for id in 0..24 {
+                let changed=good.clone()
+                if i<good.len() {
+                    changed[i]=id
+                    assert receipt_report(synthetic(mode,changed,failure),mode)?==(id==good[i])
+                }
+                let inserted=good.slice(0,i)
+                inserted.push(id)
+                for j in i..good.len() { inserted.push(good[j]) }
+                assert !receipt_report(synthetic(mode,inserted,failure),mode)?
+            }
+        }
+        for reason in ["",known.clone(),"$known,$known",case_event(20),case_event(25),case_event(26)] {
+            assert receipt_report(synthetic(mode,good,reason),mode)?==(reason==failure)
+        }
+        // Every subset and every candidate transition, followed by exactly the
+        // missing suffix. Only a previously unseen obligation may be accepted.
+        let states=if mode is .PublicTest {32u64} else {64u64}
+        for mask in 0..states {
+            let set=Vec.new<u64>()
+            for j in 0..good.len() {if (mask & (1u64<<j))!=0 {set.push(good[j])}}
+            assert receipt_report(synthetic(mode,set,failure),mode)?==(mask==states-1)
+            for id in 0..24 {
+                let seq=set.clone()
+                seq.push(id)
+                for k in good {if !seq.contains(k) {seq.push(k)}}
+                assert receipt_report(synthetic(mode,seq,failure),mode)?==(good.contains(id) && !set.contains(id))
+            }
+        }
+    }
+}
+
+test "receipt model measures the manifest exclusion and checks every covered byte" {
+    let signed = "<c2pa:manifest>YQ==</c2pa:manifest>visible"
+    let covered = "<c2pa:manifest></c2pa:manifest>visible"
+    let digest = std.enc.base64_str(std.crypto.sha256(covered), .Standard)
+    let span = r#"{"start":15,"length":4}"#
+    let report = r#"{"manifests":[{"assertions":{"c2pa.hash.data":{"hash":"b64'HASH'","exclusions":[SPAN]}}}]}"#
+        .replace("HASH", digest).replace("SPAN", span)
+    assert receipt_coverage(report, signed)?
+    for bad in [report.replace("15", "14"), report.replace(":4", ":5"), report.replace(span, ""),
+                report.replace(span, "$span,$span"), report.replace(":4", ":18446744073709551615")] {
+        assert bad != report && !receipt_coverage(bad, signed)?
+    }
+    assert !receipt_coverage(report, signed.replace("visible", "altered"))?
+    let actual=synthetic(.PublicTest,[0,4,9,10,14],case_event(24))
+    for bad in [actual.replace("sha256","other"),actual.replace("b64'","bad'"),actual.replace("='","A'")] {
+        assert bad != actual && !receipt_report(bad, .PublicTest)?
+    }
+}

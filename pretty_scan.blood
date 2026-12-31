@@ -1,0 +1,6 @@
+namespace cautio.pretty_scan
+
+// A single lookup needs only stdout. Do not link the database or regex engine.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    cautio.run_pretty_scan()?
+}

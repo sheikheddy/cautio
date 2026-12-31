@@ -1,0 +1,47 @@
+namespace ops
+
+test "IR literals encode both nibbles and demand exactly one target" {
+    let src = r#"[2 x i8] c"x\00""#
+    let expected = r#"[6 x i8] c"\00\09\AF\F0\FF\00""#
+    assert ir_literal("x",[0,9,175,240,255],src)?==expected
+    assert (try ir_literal("x",[1],"")).is_err()
+    assert (try ir_literal("x",[1],"$src$src")).is_err()
+}
+
+test "runtime manifest refuses duplicate, malformed and redirected records" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("ops-manifest")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let dir = abs(std.r#test.TempDir.path(d))?
+        mkdir("$dir/receipt")?
+        let path = "$dir/receipt/SHA256SUMS"
+        let a = sha("a")
+        let b = sha("b")
+        let first = "$a  bin/openssl\n"
+        put(path, "${first}$b  bin/c2patool\n")?
+        assert runtime_manifest(dir)?.len()==2
+        for invalid in ["", "bad  bin/openssl\n", "$a  ../bin/openssl\n",
+                        "$a  bin//openssl\n", "${first}$b  bin/openssl\n", "$first$first"] {
+            put(path,invalid)?
+            assert (try runtime_manifest(dir)).is_err()
+        }
+        put(path,first)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(path),std.path.OsPath.from_str("$dir/alias"))?
+        assert (try runtime_manifest(dir)).is_err()
+    }
+}
+
+test "ops input guard bounds bytes and verifies pins" {
+    provide { std.sys.Host } {
+        assert publication_dir("result")?==abs(".")?
+        assert publication_dir("./result")?==abs(".")?
+        let d = std.r#test.TempDir.with_prefix("ops-input")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let path = "${std.r#test.TempDir.path(d)}/input"
+        put(path,"data")?
+        assert (try safe(path,3)).is_err()
+        assert utf(safe(path,4)?)?=="data"
+        pin(path,sha("data"))?
+        assert (try pin(path,sha("different"))).is_err()
+    }
+}

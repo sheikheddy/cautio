@@ -1,0 +1,102 @@
+namespace flight
+// Fixed paths only. Never execute commands from the manifest or the environment.
+priv fn regular(p:u32)->i32 needs { Arm } {
+    let fd=Arm.open(p,35072,0)
+    let stat=buf(256)
+    require(fd>=0 && Arm.stat(fd,stat)==0 && (get(stat+16)&61440)==32768)
+    fd
+}
+priv fn fingerprint(name:u32,manifest:i32,pin:u32) needs { Arm } {
+    let fd=regular(name)
+    let h=std.crypto.Sha256.new()
+    let a:[u8;8192]=[0;8192]
+    loop {
+        let n=Arm.input(fd,mut a,8192)
+        require(n>=0)
+        if n==0 { break }
+        h.update(a[0..n.to_u64()])
+    }
+    require(Arm.close(fd)==0)
+    let bytes=h.finish()
+    let hex:[u8;64]=[0;64]
+    for i in 0..64 {
+        let v=if i%2==0 { bytes[i/2]>>4 } else { bytes[i/2]&15 }
+        hex[i]=if v<10 { v+48 } else { v+87 }
+    }
+    let p=buf(128)
+    let _=Arm.storebytes(p,hex,64)
+    if pin!=0 { require(Arm.compare(pin,p,64)==0) }
+    let n=Arm.length(name)
+    require(n<60)
+    let _=Arm.join(p,Arm.ptr("  ",32))
+    let _=Arm.join(p,name)
+    let _=Arm.join(p,Arm.ptr("\n",10))
+    if manifest>=0 {
+        let tmp=buf(128)
+        require(Arm.read(manifest,tmp,67+n).to_i64()==67+n.to_i64() && Arm.compare(tmp,p,67+n)==0)
+    }
+    send(3,p,67+n)
+}
+priv fn direct(path:u32,to:i32) needs { Arm } {
+    let fd=Arm.open(path,32961,384)
+    require(fd>=0)
+    if fd!=to { require(Arm.redirect(fd,to)==to && Arm.close(fd)==0) }
+}
+priv fn launch(argc:i32)->i32 needs { Arm } {
+    let _=Arm.mask(63)
+    let home=Arm.env(Arm.ptr("HOME",72))
+    let pwd=buf(4096)
+    let user=Arm.user(1024)
+    require(argc==1 && Arm.uid()==1024 && Arm.id()==1024 && home!=0 && Arm.length(home)>1 && user!=0)
+    require(Arm.cwd(pwd,4096)!=0 && Arm.equal(home,pwd)==0 && Arm.equal(get(user),Arm.ptr("exp",101))==0)
+    limit(4,0)
+    limit(1,65536)
+    let t=Arm.now(0)
+    let _=Arm.alarm(30)
+    let out=Arm.ptr("toGround",116)
+    let info=Arm.ptr("toGround/run-info.txt",116)
+    let err=Arm.ptr("toGround/stderr.txt",116)
+    let summary=Arm.ptr("toGround/summary.txt",116)
+    let stat=buf(256)
+    if Arm.lstat(out,stat)==0 {
+        require((get(stat+16)&61440)==16384)
+        let _=Arm.remove(info)
+        let _=Arm.remove(err)
+        let _=Arm.remove(summary)
+        require(Arm.rmdir(out)==0)
+    }
+    require(Arm.mkdir(out,448)==0)
+    direct(info,3)
+    direct(err,2)
+    say(3,Arm.ptr("start_utc=",115))
+    say(3,stamp(t))
+    let os=buf(512)
+    require(Arm.uname(os)==0)
+    say(3,Arm.ptr("\nuname=",10))
+    say(3,os)
+    let i=1u32
+    while i<5 { say(3,Arm.ptr(" ",32)); say(3,os+i*65); i+=1 }
+    say(3,Arm.ptr("\nuser=exp uid=1024\n",10))
+    let manifest=Arm.ptr("SHA256SUMS",83)
+    let fd=regular(manifest)
+    fingerprint(Arm.ptr("run",114),fd,0)
+    fingerprint(Arm.ptr("cautio-arm",99),fd,Arm.ptr("expected_arm='@ARM_SHA256@'",101)+14)
+    fingerprint(Arm.ptr("README.txt",82),fd,0)
+    fingerprint(Arm.ptr("LICENSE",76),fd,0)
+    fingerprint(Arm.ptr("NOTICES.txt",78),fd,0)
+    require(Arm.read(fd,os,1)==0 && Arm.close(fd)==0)
+    fingerprint(manifest,-1,0)
+    let now=Arm.now(0)
+    require(now>=t && now-t<30)
+    say(3,Arm.ptr("search: start_utc=",115))
+    say(3,stamp(now))
+    say(3,Arm.ptr(" cap=210s\n",32))
+    direct(summary,1)
+    let args=buf(12)
+    let time=buf(32)
+    require(Arm.format(time,"%lld",t)>0)
+    set(args,Arm.ptr("./cautio-arm",46))
+    set(args+4,time)
+    let _=Arm.exec(get(args),args)
+    2
+}

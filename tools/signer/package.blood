@@ -1,0 +1,10 @@
+Package {
+    name: "signer"
+    entry: "signer.main"
+    deps: [Dep { name: "objc", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["LAContext","new","evaluatePolicy:localizedReason:reply:","invalidate","_Block_copy",
+                  "SecKey*","SecIdentity*","SecCertificateCreateWithData","CF*","dispatch_semaphore_*","dispatch_release","dlsym"]
+        macos: Link { frameworks: ["Security","CoreFoundation","LocalAuthentication"] }
+    }
+}

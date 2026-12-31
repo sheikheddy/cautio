@@ -1,0 +1,149 @@
+namespace ops
+priv fn binding(m:std.json.Cursor,issuer:bool)->bool fails {std.json.Bad} {
+    let label=field(m,"label")?
+    if !label.starts_with("urn:c2pa:") || label.len()<=9 || label.contains("/") { return false }
+    let root="self#jumbf=/c2pa/$label"
+    let sig="$root/c2pa.signature"
+    let data="$root/c2pa.assertions/c2pa.hash.data"
+    let action="$root/c2pa.assertions/c2pa.actions.v2"
+    if field(m.field("claim.v2")?,"signature")?!=sig {return false}
+    let rows=m.field("validationResults")?.field("success")?
+    let seen=Set.new<str>()
+    while rows.next_elem()? is .Some(row) {
+        let code=field(row,"code")?
+        let url=field(row,"url")?
+        if code.contains(" ") || !seen.insert("$code $url") {return false}
+    }
+    for pair in ["claimSignature.validated $sig","claimSignature.insideValidity $sig","assertion.hashedURI.match $action","assertion.hashedURI.match $data","assertion.dataHash.match $data"] {
+        if !seen.contains(pair) {return false}
+    }
+    if issuer { seen.len()==6 && seen.contains("signingCredential.trusted $sig") } else { seen.len()==5 }
+}
+priv fn single_report(s:str,issuer:bool) fails {std.json.Bad,std.sys.IoError} {
+    let list=document(s)?.field("manifests")?
+    let .Some(m)=list.next_elem()? else {fail reject("empty manifest")}
+    need(binding(m,issuer)? && field(m.field("signature")?,"algorithm")?==(if issuer {"es384"} else {"es256"}),"unexpected binding or algorithm")?
+    let subject=m.field("signature")?.field("certificateInfo")?.field("subject")?
+    let claim=m.field("claim.v2")?
+    let title=if issuer {"Cautio archive checkpoint (test issuer)"} else {"Cautio archive checkpoint (public test key)"}
+    need(field(claim,"dc:title")?==title && field(claim.field("claim_generator_info")?,"name")?=="Cautio" &&
+        (if issuer {field(subject,"CN")?=="Cautio"} else {field(subject,"O")?=="C2PA Test Signing Cert"}),"unexpected signing profile")?
+    let checks=m.field("validationResults")?
+    let failures=checks.field("failure")?
+    if !issuer {
+        let .Some(f)=failures.next_elem()? else {fail reject("trusted test key")}
+        need(field(f,"code")?=="signingCredential.untrusted" && field(f,"url")?==field(m.field("claim.v2")?,"signature")?,"test credential")?
+    }
+    need(failures.next_elem()?.is_none() && field(m.field("claim.v2")?.field("claim_generator_info")?,"specVersion")?=="2.4","unexpected failures or spec")?
+    let assertions=m.field("assertions")?
+    let actions=assertions.field("c2pa.actions.v2")?
+    let rows=actions.field("actions")?
+    let .Some(row)=rows.next_elem()? else {fail reject("missing creation")}
+    need(assertions.get_field("c2pa.hash.data")?.is_some() && actions.field("allActionsIncluded")?.as_bool()? &&
+         field(row,"action")?=="c2pa.created" && field(row,"digitalSourceType")?=="http://cv.iptc.org/newscodes/digitalsourcetype/dataDrivenMedia" &&
+         rows.next_elem()?.is_none() && list.next_elem()?.is_none(),"invalid creation")?
+}
+priv fn issuer_fixture(p:str,ssl:str) needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    mkdir(p)?
+    call(p,ssl,["req","-new","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:secp384r1","-noenc","-sha384","-days","2",
+        "-subj","/CN=Disposable test root/O=Fixture/C=CA","-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=critical,keyCertSign,cRLSign","-keyout","ca.key","-out","roots.pem"])?
+    put("$p/extensions","basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,nonRepudiation\nextendedKeyUsage=emailProtection,1.3.6.1.4.1.62558.2.1\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")?
+    call(p,ssl,["rand","-out","password","-hex","32"])?
+    call(p,ssl,["req","-new","-newkey","ec","-pkeyopt","ec_paramgen_curve:secp384r1","-passout","file:password","-sha384",
+        "-subj","/CN=Cautio/O=Fixture/C=CA","-keyout","leaf.key","-out","leaf.csr"])?
+    call(p,ssl,["x509","-req","-in","leaf.csr","-CA","roots.pem","-CAkey","ca.key","-days","1","-sha384","-extfile","extensions","-out","chain.pem"])?
+    remove("$p/ca.key")?
+    double_at("$p/sign")?
+    put("$p/fixture-only",ssl)?
+}
+priv fn issue(c:Case,dest:str)->Vec<str> { ["check","--test-receipt","${c.dir}/log",dest.clone()] }
+// Validate the actual saved file offline, then change just its visible drawing.
+priv fn verify_drawing(d:str,name:str,head:str,issuer:bool,c2pa:str) needs {std.sys.Fs,std.sys.Process} fails {std.json.Bad,std.sys.IoError} {
+    let profile="$d/profile"
+    let svg=read("$d/$name")?
+    let roots=if issuer {",\"trust\":{\"anchors\":[{\"trust_kind\":\"manifest\",\"trust_anchors\":${quote(read("$profile/roots.pem")?)}}]}"} else {""}
+    put("$d/settings.json","{\"core\":{\"allowed_network_hosts\":[]},\"verify\":{\"verify_trust\":true,\"remote_manifest_fetch\":false,\"ocsp_fetch\":false}$roots}")?
+    if issuer { single_report(isolated(d,c2pa,["--settings","settings.json","--crjson",name.clone()],["HOME=$d"])?,true)? }
+    put("$d/edited.svg",if issuer {svg.replace("TEST ISSUER","FAKE ISSUER")} else {svg.replace(head,utf(repeated(48,64))?)})?
+    let edited=isolated(d,c2pa,["--settings","settings.json","--crjson","edited.svg"],["HOME=$d"])?
+    need(edited.contains("assertion.dataHash.mismatch"),"modified drawing accepted")?
+}
+priv fn receipt_checks(tmp:str,exe:str,issuer:bool,official:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    let c=signed_case(tmp,if issuer {"issuer"} else {"public"},exe)?
+    let d=c.dir
+    let doc="${c.root}/private-name.txt"
+    let before=std.sys.Fs.stat(doc)?
+    c.env.insert("C2PA_PRIVATE_KEY","invalid")
+    c.env.insert("C2PA_SIGN_CERT","invalid")
+    c.env.insert("C2PA_TA_URL","invalid")
+    let _=init_log(c)?
+    remove(one("$d/trust","key.pem")?)?
+    let head=sha(std.sys.Fs.read("$d/log/1.p7m")?)
+    c.env.insert("CAUTIO_EXPECT_HEAD",head.clone())
+    let target="$d/checkpoint.svg"
+    let denied="$d/refused.svg"
+    let profile="$d/profile"
+    let real:Vec<str>=["check","--receipt","$d/log",denied.clone()]
+    if issuer {
+        refuse(c,real.clone())?
+        issuer_fixture(profile,executable("CAUTIO_OPENSSL","openssl")?)?
+        c.env.insert("CAUTIO_TEST_RECEIPT_DIR",profile.clone())
+        c.env.insert("CAUTIO_RECEIPT_DIR",profile.clone())
+        refuse(c,real.clone())?
+        for name in ["sign","chain.pem","roots.pem"] {
+            acl("$profile/$name","allow write")?
+            defer clear_acl("$profile/$name")?
+            refuse(c,issue(c,target))?
+            need(!exists("$profile/calls")? && !exists(target)?,"unsafe issuer profile")?
+        }
+    }
+    let report=cli(c,issue(c,target))?
+    single_report(report,issuer)?
+    let svg=read(target)?
+    need(svg.contains(head) && svg.contains("PUBLIC TEST KEY")!=issuer && svg.contains("TEST ISSUER")==issuer &&
+        (std.sys.Fs.stat(target)?.mode&63)==0,"receipt markings")?
+    disclosure_checks(c,svg,report)?
+    for word in [d.clone(),"private-name.txt","private content"] {
+        need(!svg.contains(word) && !report.contains(word),"private content")?
+    }
+    refuse(c,issue(c,target))?
+    need(read(target)?==svg,"existing receipt replaced")?
+    link(c.root,"$d/alias")?
+    for path in ["$d/log/new.svg","$d/trust/new.svg","${c.root}/new.svg","$d/alias/new.svg","$d/new.pdf"] {
+        refuse(c,issue(c,path))?
+        need(!exists(path)?,"invalid destination")?
+    }
+    need(std.sys.Fs.stat(doc)?==before && read(doc)?=="private content\n","input changed")?
+    let c2pa=executable("CAUTIO_C2PATOOL","c2patool")?
+    verify_drawing(d,"checkpoint.svg",head,issuer,c2pa)?
+    if issuer {
+        need(exists("$profile/calls")?,"signer never invoked")?
+        perms("$profile/sign","722")?
+        refuse(c,issue(c,denied))?
+        perms("$profile/sign","700")?
+        if official!="" { put("$profile/roots.pem",read(official)?)?; refuse(c,real.clone())? }
+        remove("$profile/sign")?
+        copy("/usr/bin/false","$profile/sign")?
+        perms("$profile/sign","700")?
+    } else {
+        double_at("$d/test-validator")?
+        put("$d/fixture-only",c2pa)?
+        c.env.insert("CAUTIO_C2PATOOL","$d/test-validator")
+        acl("$d/test-validator","allow append")?
+        refuse(c,issue(c,denied))?
+        clear_acl("$d/test-validator")?
+        need(!exists("$d/invoked")? && !exists(denied)?,"unsafe validator used")?
+        refuse(c,issue(c,denied))?
+        need(exists("$d/changed")? && !exists(denied)?,"staged receipt changed after validation")?
+        c.env.insert("CAUTIO_C2PATOOL",c2pa.clone())
+        c.env.insert("CAUTIO_EXPECT_HEAD",utf(repeated(48,64))?)
+        refuse(c,issue(c,denied))?
+        c.env.insert("CAUTIO_EXPECT_HEAD",head.clone())
+        call(".","/usr/bin/touch",["-r",doc.clone(),"$d/stamp"])?
+        put(doc,"changed content\n")?
+        call(".","/usr/bin/touch",["-r","$d/stamp",doc.clone()])?
+    }
+    refuse(c,issue(c,denied))?
+    need(!exists(denied)?,"invalid receipt published")?
+    emit("PASS receipt binding, disclosure, revalidation and issuer=$issuer")?
+}

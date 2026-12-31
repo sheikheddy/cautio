@@ -1,5 +1,8 @@
 namespace cautio
 
+priv const COUNT_WINDOW_DAYS: i64 = 30
+priv const NS_PER_DAY: i64 = 86_400_000_000_000
+
 // Keep one counter per day, search scope and normalized term. No event stream.
 priv fn stat_term(input: str) -> str {
     if input.len() > 128 || clean_field(input) != input { return "" }
@@ -10,7 +13,6 @@ priv fn stat_term(input: str) -> str {
     }
     let digits: u64 = 0
     for c in term.chars() {
-        if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) { return "" }
         if c >= 48 && c <= 57 { digits += 1 }
     }
     // Preserve ordinary arXiv identifiers while skipping other long digit strings.
@@ -24,21 +26,27 @@ priv fn stat_term(input: str) -> str {
     term
 }
 
-priv fn record_count(path: str, day: i64, scope: str, term: str, hits: i64, ms: i64) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
-    if std.sys.Fs.exists(path)? && !(std.sys.Fs.stat(path)?.kind is .File) { fail std.sys.io(.Invalid, path) }
-    if !std.sys.Fs.exists(path)? { std.sys.Fs.write_atomic(path, "")? }
-    {
-        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+priv fn check_counts_path(path: str) needs { std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
+    private_file(path)?
+    for suffix in ["-journal", "-wal", "-shm"] {
+        if std.sys.Fs.exists("$path$suffix")? { private_file("$path$suffix")? }
+    }
+}
+
+priv fn record_count(path: str, day: i64, scope: str, term: str, hits: i64, ms: i64) needs { std.sys.Fs, DarwinAccess } fails { std.sys.IoError, bsqlite.Error } {
+    if !std.sys.Fs.exists(path)? {
+        let fd = std.sys.Fs.open(path, .CreateNew)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.set_file_mode(fd, 384u32)?
     }
+    check_counts_path(path)?
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN IMMEDIATE; CREATE TABLE IF NOT EXISTS counts(day INTEGER,scope TEXT,term TEXT,uses INTEGER,misses INTEGER,hits INTEGER,ms INTEGER,PRIMARY KEY(day,scope,term))")?
     let misses: i64 = if hits == 0 { 1 } else { 0 }
     let _ = db.exec_params("INSERT INTO counts VALUES(?,?,?,1,?,?,?) ON CONFLICT(day,scope,term) DO UPDATE SET uses=uses+1,misses=misses+excluded.misses,hits=hits+excluded.hits,ms=ms+excluded.ms",
         [bsqlite.OwnedVal.Int(day), bsqlite.OwnedVal.text(scope), bsqlite.OwnedVal.text(term), .Int(misses), .Int(hits), .Int(ms)])?
-    let _ = db.exec_params("DELETE FROM counts WHERE day < ?", [bsqlite.OwnedVal.Int(day - 29)])?
+    let _ = db.exec_params("DELETE FROM counts WHERE day < ?", [bsqlite.OwnedVal.Int(day - (COUNT_WINDOW_DAYS - 1))])?
     let size = db.query("SELECT count(*) FROM counts")?
     if size.rows[0].vals[0].as_i64().unwrap_or(0) > 4096 {
         let _ = db.exec("DELETE FROM counts WHERE rowid IN (SELECT rowid FROM counts ORDER BY day,uses,rowid LIMIT 128)")?
@@ -46,23 +54,27 @@ priv fn record_count(path: str, day: i64, scope: str, term: str, hits: i64, ms: 
     let _ = db.exec("COMMIT")?
 }
 
-priv fn save_count(root: str, term: str, scope: str, hits: i64, ms: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+priv fn save_count(root: str, term: str, scope: str, hits: i64, ms: i64) needs { std.sys.Fs, DarwinAccess, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
     let dir = "$root/.cautio-local"
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir,448u32)? }
-    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail std.sys.io(.NotDir,dir) }
-    let today = std.sys.Clock.wall().ns / 86400000000000
+    private_dir(dir)?
+    let today = std.sys.Clock.wall().ns / NS_PER_DAY
     std.sys.Fs.with_lock("$dir/stats.lock", .ExclusiveNonBlocking, || {
         record_count("$dir/query-counts.sqlite3", today, scope, term, hits, ms)?
     })?
 }
 
+@derive(Copy)
+priv struct SearchTerms { query: view str, scope: view str }
+
 // Only explicit CLI calls and accepted picker selections cross this boundary.
-// Failed logging is deliberately independent of search and preview.
-priv fn completed(root: str, query: str, scope: str, rows: str, started: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+// Return true only if the optional write succeeded. Search never depends on it.
+priv fn record_search_if_enabled(root: str, terms: SearchTerms, rows: str, started: u64) -> bool
+    needs { std.sys.Fs, DarwinAccess, std.sys.Clock, std.sys.Env } {
     let elapsed = (std.perf.now_ns() - started) / 1000000
-    if std.sys.Env.var("CAUTIO_LOG_QUERIES").unwrap_or("1") == "0" { return }
-    let term = stat_term(query)
-    if term == "" { return }
+    if std.sys.Env.var("CAUTIO_LOG_QUERIES").unwrap_or("") != "1" { return false }
+    let term = stat_term(terms.query)
+    if term == "" { return false }
     let n: i64 = 0
     let i: u64 = 0
     while i < rows.len() {
@@ -70,18 +82,21 @@ priv fn completed(root: str, query: str, scope: str, rows: str, started: u64) ne
         i += 1
     }
     // A scoped command with no matching library must not write into an ordinary folder.
-    if !((try has_library(root)).ok() ?? false) { return }
-    let _ = try { save_count(root,term,scope,n,elapsed.to_i64())?; true } catch { _ => false }
+    if !((try has_library(root)).ok() ?? false) { return false }
+    let saved: Option<()> = try save_count(root, term, terms.scope, n, elapsed.to_i64())
+    saved.is_some()
 }
 
 priv fn report_counts(path: str, day: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
-    let totals = db.query_params("SELECT coalesce(sum(uses),0),coalesce(sum(misses),0) FROM counts WHERE day >= ?",[bsqlite.OwnedVal.Int(day - 29)])?
+    // A clock correction may leave future rows. Exclude them from both queries.
+    let window = [bsqlite.OwnedVal.Int(day - (COUNT_WINDOW_DAYS - 1)), .Int(day)]
+    let totals = db.query_params("SELECT coalesce(sum(uses),0),coalesce(sum(misses),0) FROM counts WHERE day BETWEEN ? AND ?", window)?
     let total = totals.rows[0].vals[0].as_i64().unwrap_or(0)
     let no_hits = totals.rows[0].vals[1].as_i64().unwrap_or(0)
-    let rows = db.query_params("SELECT scope,term,sum(uses),sum(misses),sum(hits)/sum(uses),sum(ms)/sum(uses) FROM counts WHERE day >= ? GROUP BY scope,term HAVING sum(uses)>=2 ORDER BY sum(uses) DESC,sum(ms) DESC,term LIMIT 20",[bsqlite.OwnedVal.Int(day - 29)])?
-    let out = "Local searches over 30 days · $total counted · $no_hits without results\n"
+    let rows = db.query_params("SELECT scope,term,sum(uses),sum(misses),sum(hits)/sum(uses),sum(ms)/sum(uses) FROM counts WHERE day BETWEEN ? AND ? GROUP BY scope,term HAVING sum(uses)>=2 ORDER BY sum(uses) DESC,sum(ms) DESC,term LIMIT 20", window)?
+    let out = "Local searches over $COUNT_WINDOW_DAYS days · $total counted · $no_hits without results\n"
     if rows.is_empty() { out.push("No repeated queries in this window.\n"); return out }
     out.push("Uses\tMisses\tAvgHits\tAvgMs\tScope\tQuery\n")
     for row in rows.rows {
@@ -96,19 +111,20 @@ priv fn report_counts(path: str, day: i64) -> str needs { std.sys.Fs } fails { b
     out
 }
 
-priv fn show_stats(clear: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+priv fn show_stats(clear: bool) needs { std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
     let root = archive_root()
     if !has_library(root)? { std.sys.Stdio.write_out("No ArchiveBox library here.\n")?; return }
     let dir = "$root/.cautio-local"
     let path = "$dir/query-counts.sqlite3"
     if !std.sys.Fs.exists(path)? { std.sys.Stdio.write_out("No local search counts yet.\n")?; return }
-    if !(std.sys.Fs.stat(dir)?.kind is .Dir) || !(std.sys.Fs.stat(path)?.kind is .File) { fail std.sys.io(.Invalid, path) }
-    let day = std.sys.Clock.wall().ns / 86400000000000
+    private_dir(dir)?
+    check_counts_path(path)?
     std.sys.Fs.with_lock("$dir/stats.lock", .ExclusiveNonBlocking, || {
         if clear {
             std.sys.Fs.remove(path)?
             std.sys.Stdio.write_out("Local query counts cleared.\n")?
         } else {
+            let day = std.sys.Clock.wall().ns / NS_PER_DAY
             std.sys.Stdio.write_out(report_counts(path, day)?)?
         }
     })?
@@ -125,13 +141,19 @@ test "cautio filters sensitive terms and groups whitespace and case" {
 }
 
 test "cautio query counters create on first call and expire the first day" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { DarwinAccess, std.sys.SystemFs, std.sys.SystemEnv } {
         let tmp = std.r#test.TempDir.with_prefix("cautio-counts")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let root = std.r#test.TempDir.path(tmp)
         let db = "$root/counters.sqlite3"
         record_count(db, 100, "all", "example", 2, 30)?
         record_count(db, 101, "all", "example", 0, 40)?
+        // A wall-clock correction can leave later rows in the same database.
+        let earlier = report_counts(db, 100)?
+        assert earlier.contains("1 counted") && earlier.contains("0 without results")
+        assert !earlier.contains("example")
+        assert report_counts(db, 99)?.contains("0 counted")
+        assert report_counts(db, 129)?.contains("2 counted")
         let totals = report_counts(db, 101)?
         assert totals.contains("2 counted")
         assert totals.contains("1 without results")

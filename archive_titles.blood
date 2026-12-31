@@ -1,0 +1,42 @@
+namespace cautio
+
+// Keep stacked labels in their original order. A bracketed title followed
+// only by a site separator (as in "[Project] - Google Docs") is the subject.
+priv fn title_first(title: str) -> str {
+    if title == "" { return "(untitled)" }
+    let start: u64 = 0
+    while start < title.len() && title.byte(start) == '[' {
+        let .Ok(end) = try title.find_from("]", start + 1) else { break }
+        if end + 1 >= title.len() || title.byte(end + 1) != ' ' { break }
+        let label = title[(start + 1)..end]
+        if label.trim() == "" || label.contains("[") { break }
+        let next = end + 2
+        while next < title.len() && title.byte(next) == ' ' { next += 1 }
+        let rest = title[next..title.len()]
+        if rest == "" { break }
+        let separator = rest.starts_with("- ") || rest.starts_with("· ") ||
+            rest.starts_with("| ") || rest.starts_with("— ")
+        if separator && !label.starts_with("HTU · ") { break }
+        start = next
+    }
+    if start == 0 { return title.clone() }
+    "${title[start..title.len()].trim()} ${title[0..start].trim()}"
+}
+
+priv fn archive_title(title: str, url: str) -> str {
+    let clean = clean_field(title)
+    let .Some(post) = x_post(clean, url) else { return title_first(clean) }
+    x_title(post.text, post.author)
+}
+
+priv struct ArchiveTitle { title: str, url: str }
+
+priv fn archive_preview_title(root: str, stamp: str, source: ArchiveTitle) -> str needs { std.os.Libc, std.sys.Fs } {
+    let title = source.title
+    let url = source.url
+    let .Some(post) = x_post(title, url) else { return title_first(title) }
+    if post.code == "" { return x_title(post.text, post.author) }
+    let body = recovery_post_body(root, stamp, title)
+    let text = if body == "" { post.text } else { body }
+    "${x_title(text, post.author)} · ${post.code}"
+}

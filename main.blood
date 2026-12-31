@@ -1,22 +1,26 @@
 namespace cautio
-// Sanitize C0/C1 controls in one pass per field, without nested SQL replace().
+
+priv fn field_control(c: u32) -> bool {
+    c < 32 || (c >= 127 && c <= 159) || c == 0x061c || c == 0x200e || c == 0x200f ||
+        (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+// Keep TSV fields on one line and prevent directional controls from reordering labels.
 priv fn clean_field(input: str) -> str {
-    let out = "";
-    let at: u64 = 0;
-    let start: u64 = 0;
+    let out = ""
+    let at: u64 = 0
+    let start: u64 = 0
     while at < input.len() {
-        let byte = input.byte(at);
-        let c1 = byte == 194 && at + 1 < input.len() && input.byte(at + 1) < 160;
-        if byte < 32 || byte == 127 || c1 {
-            out.push(input[start..at]);
-            out.push(" ");
-            if c1 { at = at + 1; }
-            start = at + 1;
+        let ch = std.text.decode_char(input, at)
+        if field_control(ch.c) {
+            out.push(input[start..at])
+            out.push(" ")
+            start = at + ch.len
         }
-        at = at + 1;
+        at += ch.len
     }
-    if start == 0 { return input.clone(); }
-    out.push(input[start..input.len()]);
+    if start == 0 { return input.clone() }
+    out.push(input[start..input.len()])
     out
 }
 
@@ -36,7 +40,9 @@ priv fn archive_root() -> str needs { std.sys.Env } {
 }
 
 priv fn has_index(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.exists("$root/automation/search/text.sqlite3")?
+    if !database_exists(root, "automation/search/text.sqlite3")? { return false }
+    published_index("$root/automation/search/text.sqlite3")?
+    true
 }
 
 // ArchiveBox may checkpoint its WAL while a reader opens or pins a snapshot.
@@ -77,71 +83,90 @@ priv fn body_matches(root: str, query: str, mut ids: Set<str>) needs { std.sys.F
     body_matches_spec(root, compile_query(query, false), mut ids)?
 }
 
-// Private collections are outside the web mounts. Resolve by actual snapshot
-// ID so neither a URL from the web nor a timestamp can select a local file.
 priv fn has_library(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.exists("$root/data/index.sqlite3")?
+    database_exists(root, "data/index.sqlite3")?
 }
 
-priv fn saved_url(root: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
-    if !has_library(root)? { return "" }
-    let db = bsqlite.Database.open("$root/data/index.sqlite3")?
-    defer bsqlite.Database.close(move db)
-    let meta = db.query_params("SELECT url FROM core_snapshot WHERE id=?", [bsqlite.OwnedVal.text(id)])?
-    if meta.is_empty() { return "" }
-    let link = meta.rows[0].vals[0].as_str().unwrap_or("")
-    if !link.starts_with("file:///") { fail bsqlite.Error.Corrupt }
-    clean_field(link)
-}
+priv struct Collection { path: str, name: str, local: bool }
 
-priv fn locate(root: str, id: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
-    for path in ["$root/recovery", "$root/htu"] {
-        let url = saved_url(path, id)?
-        if url != "" { return (path.clone(), url) }
+priv fn collections(root: str, scope: str) -> Vec<Collection> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let found = Vec.new<Collection>()
+    let all = scope == "all"
+    if all && has_library(root)? {
+        found.push(Collection { path: root.clone(), name: "ArchiveBox", local: false })
     }
-    (root.clone(), "")
+    if (all || scope == "recovery") && has_library("$root/recovery")? {
+        found.push(Collection { path: "$root/recovery", name: "Recovery", local: true })
+    }
+    if (all || scope == "history") && has_library("$root/htu")? {
+        found.push(Collection { path: "$root/htu", name: "History", local: true })
+    }
+    found
+}
+
+priv fn has_collections(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    !collections(root, "all")?.is_empty()
+}
+
+// A duplicate ID in another collection must not redirect a selection or preview.
+priv fn locate(root: str, id: str) -> Option<Collection> needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let found: Option<Collection> = .None
+    for collection in collections(root, "all")? {
+        let db = bsqlite.Database.open("${collection.path}/data/index.sqlite3")?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query_params("SELECT id FROM core_snapshot WHERE id=? LIMIT 2", [bsqlite.OwnedVal.text(id)])?
+        if rows.is_empty() { continue }
+        if rows.len() != 1 || found.is_some() { fail bsqlite.Error.Corrupt }
+        found = .Some(Collection { path: collection.path.clone(), name: collection.name.clone(), local: collection.local })
+    }
+    found
+}
+
+priv struct ArchiveHit { added: str, line: str }
+
+// Sort once across all matching collections. Keep the sort key out of the TSV.
+priv fn archive_results(mut hits: Vec<ArchiveHit>) -> str {
+    hits.sort_by(|a: ArchiveHit, b: ArchiveHit| -> std.Ordering { b.added.cmp(a.added) })
+    let out = std.text.Builder.new()
+    for hit in hits { out.push_str(hit.line) }
+    std.text.Builder.finish(move out)
 }
 
 priv fn search_in_spec(root: str, spec: QuerySpec, scope: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     if spec is QuerySpec.Invalid { .. } { return "" }
-    let out = std.text.Builder.new()
-    let all = scope == "all"
-    let empty = spec is QuerySpec.Empty
-    if all && empty && has_library(root)? { out.push_str(search_at_spec(root, spec, false)?) }
-    if (all || scope == "recovery") && has_library("$root/recovery")? {
-        out.push_str(search_at_spec("$root/recovery", spec, true)?)
+    let hits = Vec.new<ArchiveHit>()
+    for collection in collections(root, scope)? {
+        collect_hits(collection.path, spec, collection.local, mut hits)?
     }
-    if all && !empty && has_library(root)? { out.push_str(search_at_spec(root, spec, false)?) }
-    if (all || scope == "history") && has_library("$root/htu")? {
-        out.push_str(search_at_spec("$root/htu", spec, true)?)
-    }
-    std.text.Builder.finish(move out)
+    archive_results(mut hits)
 }
 
 priv fn search_in(root: str, query: str, scope: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     search_in_spec(root, compile_query(query, false), scope)?
 }
 
-priv fn search(query: str, scope: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
-    search_in_spec(archive_root(), compile_query(query, false), scope)?
-}
-
-priv fn search_at_spec(root: str, spec: QuerySpec, saved: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn collect_hits(root: str, spec: QuerySpec, saved: bool, mut hits: Vec<ArchiveHit>) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     let pause: u64 = 4000000
     loop {
-        try { return search_at_once_spec(root, spec, saved)? } catch {
+        try { return collect_hits_once(root, spec, saved, mut hits)? } catch {
             bsqlite.Error.Busy => { retry_read(pause)?; pause = pause * 2 },
             e => fail e,
         }
     }
 }
 
+priv fn search_at_spec(root: str, spec: QuerySpec, saved: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    let hits = Vec.new<ArchiveHit>()
+    collect_hits(root, spec, saved, mut hits)?
+    archive_results(mut hits)
+}
+
 priv fn search_at(root: str, query: str, saved: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     search_at_spec(root, compile_query(query, false), saved)?
 }
 
-priv fn search_at_once_spec(root: str, spec: QuerySpec, saved: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
-    if spec is QuerySpec.Invalid { .. } { return "" }
+priv fn collect_hits_once(root: str, spec: QuerySpec, saved: bool, mut hits: Vec<ArchiveHit>) needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+    if spec is QuerySpec.Invalid { .. } { return }
     let ids = Set.new<str>()
     if !(spec is QuerySpec.Empty) && has_index(root)? {
         body_matches_spec(root, spec, mut ids)?
@@ -173,14 +198,17 @@ priv fn search_at_once_spec(root: str, spec: QuerySpec, saved: bool) -> str need
         }
         _ => (),
     }
-    let rows = db.query("SELECT id,timestamp,title,url FROM core_snapshot ORDER BY added DESC")?
-    let out = std.text.Builder.new()
+    // Limit the combined output across collections before building the TSV or picker rows.
+    let available: u64 = 67108864
+    for hit in hits { available -= hit.line.len() + hit.added.len() }
+    // Finish all reads before appending anything so a Busy retry cannot duplicate hits.
+    let rows = db.query("SELECT id,timestamp,title,url,added FROM core_snapshot")?
     for row in rows.rows {
         let .Some(id) = row.vals[0].as_str() else { fail bsqlite.Error.Corrupt }
         let .Some(stamp) = row.vals[1].as_str() else { fail bsqlite.Error.Corrupt }
         let title = row.vals[2].as_str().unwrap_or("")
         let .Some(url) = row.vals[3].as_str() else { fail bsqlite.Error.Corrupt }
-        // Private file URLs share an absolute home directory. Match the original URL in the body.
+        // Local file URLs share an absolute home directory. Match the original URL in the body.
         let keep = match spec {
             QuerySpec.Empty => true,
             QuerySpec.Literal { lower, .. } => ids.contains(id) || std.text.ascii_lower_str(title).contains(lower) ||
@@ -190,19 +218,17 @@ priv fn search_at_once_spec(root: str, spec: QuerySpec, saved: bool) -> str need
             QuerySpec.Invalid { .. } => false,
         }
         if !keep { continue }
-        out.push_str(clean_field(id))
-        out.push_str("\t")
-        out.push_str(clean_field(stamp))
-        out.push_str("\t")
-        out.push_str(if title == "" { "(untitled)" } else { clean_field(title) })
-        out.push_str("\t")
-        out.push_str(clean_field(url))
-        out.push_str("\n")
+        let added = row.vals[4].as_str().unwrap_or("")
+        let label = archive_title(title, url)
+        let line = "${clean_field(id)}\t${clean_field(stamp)}\t$label\t${clean_field(url)}\n"
+        let size = added.len() + line.len()
+        if hits.len() >= 100000 || size > available { fail check_error("too many search results, narrow the query") }
+        available -= size
+        hits.push(ArchiveHit { added, line })
     }
-    std.text.Builder.finish(move out)
 }
 
-priv fn excerpt_spec(root: str, stamp: str, id: str, spec: QuerySpec) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+priv fn excerpt_spec(root: str, stamp: str, id: str, spec: QuerySpec) -> str needs { std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     if !has_index(root)? { return "(Metadata only. Run cautio index to build full-text search.)" }
     let db = bsqlite.Database.open("$root/automation/search/text.sqlite3")?
     defer bsqlite.Database.close(move db)
@@ -229,11 +255,7 @@ priv fn excerpt_spec(root: str, stamp: str, id: str, spec: QuerySpec) -> str nee
     }
 }
 
-priv fn excerpt(root: str, stamp: str, id: str, query: str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
-    excerpt_spec(root, stamp, id, compile_query(query, false))?
-}
-
-priv fn preview_text_in_spec(base: str, id: str, spec: QuerySpec) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn preview_text_in_spec(base: str, id: str, spec: QuerySpec) -> str needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     let pause: u64 = 4000000
     loop {
         try { return preview_text_once_spec(base, id, spec)? } catch {
@@ -243,17 +265,14 @@ priv fn preview_text_in_spec(base: str, id: str, spec: QuerySpec) -> str needs {
     }
 }
 
-priv fn preview_text_in(base: str, id: str, query: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn preview_text_in(base: str, id: str, query: str) -> str needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     preview_text_in_spec(base, id, compile_query(query, false))?
 }
 
-priv fn preview_text(id: str, query: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
-    preview_text_in_spec(archive_root(), id, compile_query(query, false))?
-}
-
-priv fn preview_text_once_spec(base: str, id: str, spec: QuerySpec) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
+priv fn preview_text_once_spec(base: str, id: str, spec: QuerySpec) -> str needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, bsqlite.Error } {
     if id.len() != 32 { return "No snapshot selected\n" }
-    let (root, private_link) = locate(base, id)?
+    let .Some(source) = locate(base, id)? else { return "Snapshot no longer exists\n" }
+    let root = source.path
     let db = bsqlite.Database.open("$root/data/index.sqlite3")?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
@@ -262,36 +281,58 @@ priv fn preview_text_once_spec(base: str, id: str, spec: QuerySpec) -> str needs
     if meta.is_empty() { return "Snapshot no longer exists\n" }
     let row = meta.rows[0].vals
     let .Some(stamp) = row[0].as_str() else { fail bsqlite.Error.Corrupt }
-    let text = clean_field(row[1].as_str().unwrap_or(""))
-    let title = if text == "" { "(untitled)" } else { text }
-    let url = clean_field(row[2].as_str().unwrap_or(""))
+    let original = ArchiveTitle {
+        title: clean_field(row[1].as_str().unwrap_or("")),
+        url: clean_field(row[2].as_str().unwrap_or("")),
+    }
+    let title = archive_preview_title(root, stamp, original)
+    let url = original.url
     let tags = db.query_params("SELECT t.name FROM core_snapshot_tags st JOIN core_tag t ON t.id=st.tag_id WHERE st.snapshot_id=? ORDER BY t.name", key)?
     let names = Vec.new<str>()
     for r in tags.rows { names.push(clean_field(r.vals[0].as_str().unwrap_or(""))) }
     let labels = if names.is_empty() { "(none)" } else { std.text.join(names, ", ") }
     let body = excerpt_spec(root, stamp, id, spec)?
-    let location = if private_link == "" && !url.starts_with("file:///") { "Original" } else { "Local backup" }
+    let location = if !source.local && !url.starts_with("file:///") { "Original" } else { "Local file" }
     let time = clean_field(stamp)
     "$title\n$location: $url\nSnapshot: $time\nTags: $labels\n\nIndexed text excerpt:\n$body\n"
 }
 
-priv fn preview(id: str, query: str) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
-    let text = preview_text(id, query)?
-    std.sys.Stdio.write_out(text)?
+priv fn memory_only() -> bool needs { std.sys.Env } fails { std.sys.IoError } {
+    match std.sys.Env.var("CAUTIO_MEMORY_ONLY").unwrap_or("0") {
+        "1" => true,
+        "0" => false,
+        _ => fail check_error("CAUTIO_MEMORY_ONLY must be 0 or 1"),
+    }
 }
 
-priv fn ui_source(source: SourceMode, scope: str, initial: str, regex_mode: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, bsqlite.Error } {
-    if source is SourceMode.Folder { root } { folder_ensure_ready(root)? }
-    run_picker(source, scope, initial, regex_mode)?
+priv fn require_folder() -> std.sys.IoError {
+    check_error("memory-only mode supports folder search, preview and the picker")
 }
 
-priv fn run_search_out(source: SourceMode, scope: str, query: str, regex_mode: bool, count: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+priv fn ui_source(source: SourceMode, scope: str, initial: str, regex_mode: bool) needs { std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, bsqlite.Error } {
+    let memory = Vec.new_linear<bsqlite.Database>()
+    defer close_memory(move memory)
+    if memory_only()? {
+        let SourceMode.Folder { root } = source else { fail require_folder() }
+        memory.push_linear(memory_index(root)?)
+    } else if source is SourceMode.Folder { root } { folder_ensure_ready(root)? }
+    run_picker(source, scope, initial, regex_mode, mut memory)?
+}
+
+priv fn run_search_out(source: SourceMode, scope: str, query: str, regex_mode: bool, count: bool) needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
     let started = std.perf.now_ns()
     let spec = compile_query(query, regex_mode)
     if spec is QuerySpec.Invalid { msg } {
         if !count { std.sys.Stdio.write_out("!\tINVALID REGEX\n")? }
-        std.sys.Stdio.eprintln("cautio: invalid regex: $msg")
-        fail std.sys.io(.Invalid, "invalid regex: $msg")
+        std.sys.Stdio.eprintln("cautio: invalid regex: ${clean_field(msg)}")
+        fail std.sys.io(.Invalid, "invalid regex: ${clean_field(msg)}")
+    }
+    if memory_only()? {
+        let SourceMode.Folder { root } = source else { fail require_folder() }
+        let db = memory_index(root)?
+        defer bsqlite.Database.close(move db)
+        std.sys.Stdio.write_out(folder_search_db(mut db, spec)?)?
+        return
     }
     if source is SourceMode.Folder { root } { folder_ensure_ready(root)? }
     let rows = try {
@@ -303,7 +344,7 @@ priv fn run_search_out(source: SourceMode, scope: str, query: str, regex_mode: b
         e => { std.sys.Stdio.write_out("!\tSEARCH ERROR\n")?; fail e },
     }
     if source is SourceMode.ArchiveBox { root } && count && std.sys.Env.var("FZF_QUERY").is_none() {
-        completed(root, query, scope, rows, started)
+        let _ = record_search_if_enabled(root, SearchTerms { query, scope }, rows, started)
     }
     std.sys.Stdio.write_out(rows)?
 }
@@ -325,25 +366,74 @@ priv fn strip_regex_flags(args: [str]) -> (bool, Vec<str>) {
 }
 
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    provide { DarwinAccess, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+        try { run_cli()? } catch {
+            std.sys.IoError { kind, path } => fail std.sys.io(kind, clean_field(path)),
+            e => fail e,
+        }
+    }
+}
+
+priv fn run_cli() needs { terminal.HostSys, std.os.ExitCleanup, std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, bsqlite.Error } {
     let raw_args = std.os.args()
+    if !raw_args.is_empty() && raw_args[0] == "context" {
+        context_command(raw_args.view_of())?
+        return
+    }
     if !raw_args.is_empty() && raw_args[0] == "check" {
+        if memory_only()? { fail require_folder() }
         check_command(raw_args.view_of())?
         return
     }
     let (regex_mode, args) = strip_regex_flags(raw_args.view_of())
     let cmd = if args.len() > 0 { args[0] } else { "" }
     if cmd == "--help" || cmd == "-h" {
-        std.sys.Stdio.write_out("cautio [-r] [DIR] [QUERY]            Search ArchiveBox or any local folder of HTML/PDF/Markdown/text\ncautio history [-r] [QUERY]          Browse optional local visit history\ncautio recovery [-r] [QUERY]         Browse optional local recovery records\ncautio search [-r] QUERY [DIR]       Search ArchiveBox or a local folder\ncautio search-history [-r] QUERY     Search only local history\ncautio search-recovery [-r] QUERY    Search only recovery records\ncautio preview [-r] ID [QUERY]       Show a matching excerpt\ncautio stats                         Frequent queries over the past 30 days\ncautio stats clear                   Clear the local query counts\ncautio index [DIR] | init            Build or refresh the full-text index\ncautio check [DIR]                   Check index structure and source references\ncautio check --init-log LOG [DIR]    Create a signing key and the first signed entry\ncautio check --append LOG [DIR]      Record an intentional change after checking the log\ncautio check --verify-data LOG [DIR] Verify signed history and current data\ncautio check --print-manifest [DIR]  Inspect current hashes (unsigned)\nRegex: pass -r / --regex, wrap a query in /pattern/ (or /pattern/i), or press Ctrl+R in the picker\nCAUTIO_DIR / ARCHIVEBOX_DIR selects the target library; CAUTIO_LOG_QUERIES=0 disables query counting\n")?
+        std.sys.Stdio.write_out(r#"cautio [-r] [DIR] [QUERY]            Browse all collections or a local folder
+cautio search [-r] QUERY [DIR]       Print matches across all collections or a folder
+cautio context LITERAL FILE [BYTES]  Last exact log hit with preceding lines (default 500 bytes)
+cautio preview [-r] ID [QUERY]       Show a matching excerpt
+cautio stats [clear]                 Show or clear local query counts
+cautio index [DIR] | init            Build or refresh the selected index
+cautio check [DIR]                   Check index structure and source references
+cautio check --init-log LOG [DIR]    Create a signing key and the first signed entry
+cautio check --preflight LOG [DIR]   Verify the chain and preview the next entry as JSON
+    Inspect data_matches. No signing or append. Pin next_payload_sha256 with
+    CAUTIO_EXPECT_PAYLOAD on --append to require the reviewed proposal.
+cautio check --append LOG [DIR]      Record an intentional change after checking the log
+cautio check --append-reviewed LOG REVIEW.json [DIR]
+    Require an unchanged, owner-only --preflight record before signing.
+cautio check --verify-data LOG [DIR] Compare index and sources with the signed local log
+cautio check --print-manifest [DIR]  Print unsigned hashes and private file paths
+
+Archive checks do not validate Content Credentials in source files.
+cautio check --receipt LOG OUT.svg [DIR]
+    Requires a separate ES384 signer in CAUTIO_RECEIPT_DIR and C2PA trust.
+cautio check --test-receipt LOG OUT.svg [DIR]
+    Create a development SVG after verification and print its C2PA crJSON report.
+    Uses the public test key unless CAUTIO_TEST_RECEIPT_DIR specifies a test signer.
+    Never use a test receipt as proof of identity or origin.
+
+By default, ArchiveBox, recovery records and visit history are searched together.
+To narrow the picker, use cautio history [QUERY] or cautio recovery [QUERY].
+For filtered output, use cautio search-history QUERY or cautio search-recovery QUERY.
+Use -r / --regex, /pattern/ or /pattern/i, or press Ctrl+R in the picker.
+CAUTIO_DIR or ARCHIVEBOX_DIR selects a library. CAUTIO_LOG_QUERIES=1 enables local query counting.
+CAUTIO_MEMORY_ONLY=1 keeps a folder index in memory and skips PDF bodies.
+CAUTIO_LOG_PASSPHRASE_FILE selects a private file for encrypted log keys.
+"#)?
     } else if cmd == "stats" {
+        if memory_only()? { fail require_folder() }
         if args.len() == 1 { show_stats(false)? }
         else if args.len() == 2 && args[1] == "clear" { show_stats(true)? }
         else { std.sys.Stdio.write_out("Usage: cautio stats [clear]\n")? }
     } else if cmd == "index" || cmd == "init" {
+        if memory_only()? { fail require_folder() }
         match resolve_source(if args.len() > 1 { args[1] } else { "" })? {
             SourceMode.ArchiveBox { root } => refresh_in(root)?,
             SourceMode.Folder { root } => {
                 let st = folder_refresh(root, false)?
-                std.sys.Stdio.write_out("Folder index ready for $root. Indexed ${st.total} files (updated ${st.updated}, removed ${st.removed}).\n")?
+                std.sys.Stdio.write_out("Folder index ready for ${clean_field(root)}. Indexed ${st.total} files (updated ${st.updated}, removed ${st.removed}).\n")?
             }
         }
     } else if cmd == "preview" {
@@ -351,17 +441,27 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, s
         let query = if args.len() > 2 { args[2] } else { "" }
         let spec = compile_query(query, regex_mode)
         if spec is QuerySpec.Invalid { msg } {
-            std.sys.Stdio.eprintln("cautio: invalid regex: $msg")
-            fail std.sys.io(.Invalid, "invalid regex: $msg")
+            std.sys.Stdio.eprintln("cautio: invalid regex: ${clean_field(msg)}")
+            fail std.sys.io(.Invalid, "invalid regex: ${clean_field(msg)}")
         }
-        let text = match resolve_source("")? {
+        let source = resolve_source("")?
+        let text = if memory_only()? {
+            let SourceMode.Folder { root } = source else { fail require_folder() }
+            let db = memory_index(root)?
+            defer bsqlite.Database.close(move db)
+            folder_preview_db(mut db, root, id, spec, true, .Command)?
+        } else { match source {
             SourceMode.ArchiveBox { root } => preview_text_in_spec(root, id, spec)?,
-            SourceMode.Folder { root } => { folder_ensure_ready(root)?; folder_preview_text_spec(root, id, spec)? }
-        }
+            SourceMode.Folder { root } => { folder_ensure_ready(root)?; folder_preview_text_spec(root, id, spec, .Command)? }
+        } }
         std.sys.Stdio.write_out(text)?
     } else if cmd == "search" || cmd == "search-recovery" || cmd == "search-history" || cmd == "--picker" {
         let reload = cmd == "--picker"
         let kind = if reload && args.len() > 1 { args[1] } else { cmd }
+        if reload && kind != "all" && kind != "search" && kind != "history" && kind != "recovery" &&
+           kind != "search-history" && kind != "search-recovery" {
+            fail std.sys.io(.Invalid, "expected a picker collection")
+        }
         let scope = if kind == "search-recovery" || kind == "recovery" { "recovery" }
                     else if kind == "search-history" || kind == "history" { "history" } else { "all" }
         let off: u64 = if reload { 2 } else { 1 }
@@ -370,20 +470,15 @@ pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, s
                   else { SourceMode.ArchiveBox { root: archive_root() } }
         run_search_out(src, scope, query, regex_mode, !reload)?
     } else if cmd == "recovery" || cmd == "history" {
-        let base = archive_root()
-        let path = if cmd == "recovery" { "$base/recovery" } else { "$base/htu" }
-        if has_library(path)? {
-            provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-                ui_source(SourceMode.ArchiveBox { root: base }, cmd, if args.len() > 1 { args[1] } else { "" }, regex_mode)?
-            }
-        } else { std.sys.Stdio.write_out("No such private collection here.\n")? }
+        // An explicit private scope must never fall through to the default folder or all collections.
+        let root = archive_root()
+        if collections(root, cmd)?.is_empty() { fail std.sys.io(.Invalid, "no $cmd collection in this library") }
+        ui_source(SourceMode.ArchiveBox { root }, cmd, if args.len() > 1 { args[1] } else { "" }, regex_mode)?
     } else if cmd != "" && is_dir(cmd) {
         let src = resolve_source(cmd)?
-        provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-            ui_source(src, "all", if args.len() > 1 { args[1] } else { "" }, regex_mode)?
-        }
+        ui_source(src, "all", if args.len() > 1 { args[1] } else { "" }, regex_mode)?
     } else {
         let src = resolve_source("")?
-        provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { ui_source(src, "all", cmd, regex_mode)? }
+        ui_source(src, "all", cmd, regex_mode)?
     }
 }

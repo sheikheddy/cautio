@@ -1,0 +1,126 @@
+namespace ops
+
+// Independent CLI scenarios. Each starts from a different valid, signed folder.
+priv fn routing_case(move c:Case,kind:str) needs {std.sys.Fs,std.sys.Process,std.sys.Env} fails {std.sys.IoError,std.json.Bad} {
+    let d=c.dir
+    let log="$d/log"
+    let dest="$d/receipt.svg"
+    let head=one("$d/trust","HEAD")?
+    let first=file_digest("$log/1.p7m")?
+    if kind=="target" {
+        let other="$d/other"
+        mkdir(other)?
+        put("$other/second.txt","other collection")?
+        let _=cli(c,["index",other.clone()])?
+        let _=cli(c,["check","--init-log","$d/other-log",other.clone()])?
+        let before=state(d)?
+        let explicit=document(cli(c,["check","--preflight","$d/other-log",other.clone()])?)?
+        let implicit=document(preview_check(c)?)?
+        need(field(explicit,"root_sha256")?==sha(other) && field(explicit,"head_sha256")?==file_digest("$d/other-log/1.p7m")? &&
+            field(implicit,"root_sha256")?==sha(c.root) && field(implicit,"head_sha256")?==first,"wrong preview target")?
+        expect_refusal(c,["check","--preflight",log.clone(),""],"usage: cautio check")?
+        need(before==state(d)?,"preview changed a collection")?
+    } else if kind=="dispatch" {
+        let before=state(d)?
+        let flags:Vec<str>=["--print-manifest","--init-log","--append","--append-reviewed","--preflight","--verify-data","--receipt","--test-receipt"]
+        for op in flags {
+            let args:Vec<str>=["check",op.clone()]
+            if op!="--print-manifest" {args.push(log.clone())}
+            if op=="--receipt" || op=="--test-receipt" || op=="--append-reviewed" {args.push(dest.clone())}
+            for extra in flags {
+                let mixed=args.clone()
+                mixed.push(extra.clone())
+                expect_refusal(c,move mixed,"usage: cautio check")?
+            }
+        }
+        need(before==state(d)? && !exists(dest)?,"mixed operations had side effects")?
+        need(cli(c,["check","--verify-data",log.clone()])?.contains(first),"valid verification failed")?
+    } else if kind=="operands" {
+        let before=state(d)?
+        expect_refusal(c,["check","--append",log.clone(),""],"usage: cautio check")?
+        for op in ["--init-log","--append","--append-reviewed","--preflight","--verify-data","--receipt","--test-receipt"] {
+            expect_refusal(c,["check",op.clone()],"usage: cautio check")?
+            let args:Vec<str>=["check",op.clone(),log.clone()]
+            if op=="--receipt" || op=="--test-receipt" || op=="--append-reviewed" {
+                expect_refusal(c,args.clone(),"usage: cautio check")?
+                expect_refusal(c,["check",op.clone(),log.clone(),""],"usage: cautio check")?
+                args.push(dest.clone())
+            }
+            args.push(c.root.clone())
+            args.push("surplus")
+            expect_refusal(c,move args,"usage: cautio check")?
+        }
+        need(before==state(d)?,"malformed request changed state")?
+        let _=cli(c,["check","--append",log.clone(),c.root.clone()])?
+        need(read(head)?=="cautio-head-v1 2 ${file_digest("$log/2.p7m")?}\n","valid append failed")?
+    } else if kind=="owner" {
+        let p="$d/profile"
+        issuer_fixture(p,executable("CAUTIO_OPENSSL","openssl")?)?
+        c.env.insert("CAUTIO_TEST_RECEIPT_DIR",p.clone())
+        expect_refusal(c,["check","--receipt",log.clone(),dest.clone()],"set CAUTIO_RECEIPT_DIR")?
+        need(!exists("$p/calls")? && !exists(dest)?,"production used a test profile")?
+        let _=c.env.remove("CAUTIO_TEST_RECEIPT_DIR")
+        c.env.insert("CAUTIO_RECEIPT_DIR",p.clone())
+        single_report(cli(c,issue(c,dest))?,false)?
+        need(read(dest)?.contains("PUBLIC TEST KEY") && !exists("$p/calls")?,"test used the production profile")?
+        c.env.insert("CAUTIO_TEST_RECEIPT_DIR",p.clone())
+        single_report(cli(c,issue(c,"$d/issuer.svg"))?,true)?
+        need(read("$p/calls")?=="called\n","test issuer call count")?
+    } else if kind=="range" {
+        let anchor=read(head)?
+        for wrong in ["1.P7M","0.p7m","2.p7m","01.p7m"] {
+            call(d,"/bin/mv",["log/1.p7m","saved"])?
+            call(d,"/bin/mv",["saved","log/$wrong"])?
+            expect_refusal(c,["check","--verify-data",log.clone()],"numbered .p7m files")?
+            expect_refusal(c,["check","--append",log.clone()],"numbered .p7m files")?
+            need(read(head)?==anchor && file_digest("$log/$wrong")?==first,"invalid inventory changed")?
+            call(d,"/bin/mv",["log/$wrong","saved"])?
+            call(d,"/bin/mv",["saved","log/1.p7m"])?
+        }
+        let _=cli(c,["check","--verify-data",log.clone()])?
+    } else if kind=="binding" {
+        let tool=executable("CAUTIO_C2PATOOL","c2patool")?
+        double_at("$d/test-validator")?
+        put("$d/fixture-only",tool)?
+        put("$d/omit-binding","yes")?
+        c.env.insert("CAUTIO_C2PATOOL","$d/test-validator")
+        expect_refusal(c,issue(c,dest),"unexpected C2PA test receipt or validation result")?
+        need(exists("$d/report-changed")? && !exists("$d/changed")? && !exists(dest)?,"invalid binding published")?
+        c.env.insert("CAUTIO_C2PATOOL",tool)
+        single_report(cli(c,issue(c,dest))?,false)?
+        need(read(dest)?.contains(first),"valid receipt missing")?
+    } else if kind=="coverage" {
+        for i in 0..2 {let _=cli(c,["check","--append",log.clone()])?}
+        let anchor=read(head)?
+        // Use a valid entry from another position so a signature-only check
+        // or verification of just the last entry cannot satisfy this test.
+        for n in 1..4 {
+            let path="$log/$n.p7m"
+            let original=std.sys.Fs.read(path)?
+            let other=if n==1 {2u64} else {1u64}
+            std.sys.Fs.write(path,std.sys.Fs.read("$log/$other.p7m")?)?
+            for op in ["--verify-data","--preflight","--append"] {
+                expect_refusal(c,["check",op.clone(),log.clone()],"broken chain at entry $n")?
+            }
+            need(read(head)?==anchor && !exists("$log/4.p7m")?,"unverified history extended")?
+            std.sys.Fs.write(path,original)?
+            let _=cli(c,["check","--verify-data",log.clone()])?
+        }
+    } else {fail reject("unknown routing case")}
+}
+
+priv fn routing_suite(tmp:str,exe:str) needs {std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio} fails {std.sys.IoError} {
+    let failed=Vec.new<str>()
+    for kind in ["target","dispatch","operands","owner","range","binding","coverage"] {
+        try {
+            let c=signed_case(tmp,kind,exe)?
+            let _=init_log(c)?
+            routing_case(move c,kind)?
+            emit("PASS routing $kind")?
+        } catch {
+            std.json.Bad {..} => failed.push("$kind invalid JSON"),
+            std.sys.IoError {path,..} => failed.push("$kind $path"),
+        }
+    }
+    need(failed.is_empty(),"${failed.len()} failed routing scenarios\n${std.text.join(failed,"\n")}")?
+}

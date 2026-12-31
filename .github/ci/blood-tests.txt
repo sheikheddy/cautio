@@ -1,0 +1,71 @@
+bsqlite.fts5: DDL validation, collisions, introspection, and unsupported forms
+bsqlite.fts5: MATCH syntax, phrase prefix, unicode61, and error parity
+bsqlite.fts5: bidirectional stock sqlite3 interop and integrity-check
+bsqlite.fts5: bidirectional stock sqlite3 interop for contentless_delete=1 and default
+bsqlite.fts5: combine direct inserts until reads and transaction boundaries
+bsqlite.fts5: contentless, default content-bearing, and DROP cleanup
+bsqlite.fts5: contentless_delete=1 V2 tombstones, edge rowids, rehash, compaction, and subqueries
+bsqlite.fts5: deleting missing or already-deleted rowid on non-empty index fails Corrupt without mutating stats
+bsqlite.fts5: drift corrupt laziness, content_rowid affinity, and rhs rowid shadowing
+bsqlite.fts5: duplicate rowid insert fails Constraint and conflict clauses fail Unsupported without corrupting shadow tables
+bsqlite.fts5: external content update and delete triggers see pending inserts
+bsqlite.fts5: failed table switch and compile error preserve tokenless rows
+bsqlite.fts5: inserts stay visible while a shadow reader is parked
+bsqlite.fts5: multiple spills preserve positions and weighted bm25 after reopen
+bsqlite.fts5: notes schema, ALTER ADD COLUMN with triggers, and trigger sync
+bsqlite.fts5: partial-merge output preservation and averages n_row overflow
+bsqlite.fts5: porter stemmer and unicode61 remove_diacritics 0/1/2 parity
+bsqlite.fts5: review fixes (rd0 leading diacritics, real rowid bounds, hidden col DELETE, trigger scope/affinity, corrupt tomb)
+bsqlite.fts5: review regressions (shadow lock, DDL, MATCH grammar, CTE/subquery, counters, tokens)
+bsqlite.fts5: rollback, savepoints, empty docs, extreme rowids, memory, and compaction
+bsqlite.fts5: statement abort after a batch spill retains prior inserts only
+bsqlite.fts5: stock UPDATE merged delete+poslist, varint-safe split, invalid UTF-8, and corrupt leaf
+bsqlite.fts5: switching tables and reading from a write preserve posting order
+bsqlite.fts5: trigger WHEN EXISTS and DELETE FROM fts WHERE rowid = (SELECT ...) with NEW/OLD
+bsqlite.fts5: trigram overlaps, Unicode, unindexed IDs and deletion
+bsqlite.fts_guard_missing skips out-of-bounds table ids
+cautio.Darwin ACL read grants exclude writes and unknown bits
+cautio.HTML text and whitespace
+cautio.PRETTY: recover an event without an index
+cautio.PRETTY: replay telemetry with the Cautio folder index and search engine
+cautio.cautio check: each operation has one argument shape and no empty operands
+cautio.cautio check: manifest covers source bytes, quoted paths and the exact published index
+cautio.cautio check: validate archive references and detect edits that leave index.json alone
+cautio.cautio filters sensitive terms and groups whitespace and case
+cautio.cautio query counters create on first call and expire the first day
+cautio.cautio: X post titles put the tweet first without changing links or metadata matches
+cautio.cautio: X titles respect the source and fall back to ordinary labels without tweet text
+cautio.cautio: a searchable label follows the same title in the list and preview
+cautio.cautio: comments, truncated markup, entity references and raw text
+cautio.cautio: controls in metadata cannot add columns, rows or terminal escapes
+cautio.cautio: default picker and search combine all available collections newest first
+cautio.cautio: empty embed falls through to searchable SingleFile text
+cautio.cautio: folder title extraction, file url encoding, and incremental folder index
+cautio.cautio: insert, change and remove a snapshot in a private generation
+cautio.cautio: literal markup inside text fields and frame fallback
+cautio.cautio: orphan link, control bytes and table text order
+cautio.cautio: titles precede leading labels, including stacked history and paper IDs
+cautio.context: latest hit ends the reply and only whole preceding lines fit
+cautio.directory budget counts ignored entries and cumulative paths
+cautio.folder scan: sibling depths stay independent and hidden entries are ignored
+cautio.picker: ctrl+r regex toggle, badge rendering, zero-width highlight, and invalid regex warning
+cautio.picker: labels, initial query and wrapped line positions stay distinct
+cautio.picker: parses tsv rows and skips error markers
+cautio.picker: renders cleanly across wide, stacked, and tiny grids with valid invariants
+cautio.picker: utf8 query editing, paste sanitization, and key navigation
+cautio.prefilter: keep first occurrence of each usable arm and reject partial coverage
+cautio.receipt model measures the manifest exclusion and checks every covered byte
+cautio.receipt model requires both created assertions and the referenced data binding
+cautio.receipt model verifies all 1560 success orders and rejects malformed reports
+cautio.receipt: distinct test and issuer labels and directory boundaries
+cautio.receipt: limits visible data to the checkpoint and labels the public key
+cautio.receipt: reject protected directories and an existing output before signing
+cautio.receipt: reject unexpected markup even before an unchanged drawing
+cautio.receipt: require both a valid binding and the explicit test trust failure
+cautio.regex: end-to-end ArchiveBox and folder search with prefilter and fallback scan
+cautio.regex: inline slash syntax, smart-case, and prefilter planning
+cautio.regex: utf8-safe excerpt centering on match
+cautio.security: only a unique matching local record can return its existing snapshot
+cautio.security: snapshot paths, base URLs and terminal fields
+cautio.signed log: argument paths distinguish signer, scratch and optional passfile
+cautio.signed log: signed payload must match this root, position and predecessor

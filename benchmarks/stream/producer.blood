@@ -1,0 +1,105 @@
+namespace bench
+
+priv fn idle() needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/nvidia-smi")
+    cmd.args = ["--query-gpu=name,power.limit,utilization.gpu,memory.used","--format=csv,noheader,nounits"]
+    let board_line = "NVIDIA H200 NVL, 600.00, 0, 0"
+    check(run(cmd)?.trim()=="$board_line\n$board_line","expected two idle H200 NVLs with 600W limits")?
+}
+priv fn profile() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let image = sha(std.sys.Fs.read("/proc/self/exe")?)
+    let cuda_lib = sha(std.sys.Fs.read("/usr/lib/x86_64-linux-gnu/libcuda.so.1")?)
+    let nv = sha(std.sys.Fs.read("/usr/lib/x86_64-linux-gnu/libnvidia-ml.so.1")?)
+    let blas = sha(std.sys.Fs.read("/home/tenant/qwen3-serving/.venv/lib/python3.12/site-packages/nvidia/cu13/lib/libcublas.so.13")?)
+    "{\"binary\":\"$image\",\"cublas\":\"$blas\",\"cuda\":\"$cuda_lib\",\"nvml\":\"$nv\"}"
+}
+priv fn vocab(dir: str) -> Map<u64,str> needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad } {
+    let raw = file("$dir/vocab.json")?
+    let d = parse(raw)?
+    let pieces = Map.new<u64,str>()
+    while d.next_field()? is .Some(f) {
+        let token = f.key_str()?.replace("Ġ"," ").replace("Ċ","\n").replace("ĉ","\t")
+            .replace("âĢĻ","’").replace("âĢĶ","—").replace("âĢĵ","–")
+        pieces.insert(f.value.as_u64()?,move token)
+    }
+    pieces.insert(151645,"<|im_end|>")
+    pieces
+}
+priv fn generate(mut sender: Sender, dir: str, single: bool) needs { Device, std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError,std.json.Bad } {
+    let vocabulary = vocab(dir)?
+    if single { production(parse(environment()?)?)? } else { idle()? }
+    let a = board(0)?
+    let b = if single { 0u64 } else { board(1)? }
+    let e0 = if single { 0u64 } else { meter(a,true)? }
+    let e1 = if single { 0u64 } else { meter(b,true)? }
+    let begin = std.sys.Clock.now()
+    let weights = load_weights(dir)?
+    let cache = Vec.new<Cache>()
+    for _i in 0..36 { cache.push(Cache { keys:[],vals:[] }) }
+    // Cached Qwen tokenizer, fixed public prompt with thinking disabled.
+    let prompt: Vec<u64> = [151644,872,198,7985,3040,2805,5128,911,264,23210,10099,264,11794,26413,
+                            916,32166,13,2308,2265,13,151645,198,151644,77091,198,151667,271,151668,271]
+    let answer = ""
+    let peak0 = 0u64
+    let peak1 = 0u64
+    let total = 0u64
+    let id = prompt[0]
+    let stop = "limit"
+    let samples = 0u64
+    for i in 0..prompt.len()+63 {
+        let start = std.sys.Clock.now()
+        let show = i+1 >= prompt.len()
+        id = forward(weights,mut cache,id,show)?
+        let telemetry = ""
+        if !single {
+            let x = meter(a,false)?
+            let y = meter(b,false)?
+            samples += 1
+            peak0 = std.num.max(peak0,x)
+            peak1 = std.num.max(peak1,y)
+            total = std.num.max(total,x+y)
+            telemetry = "\"board_mw\":[$x,$y],"
+        }
+        let busy = std.sys.Clock.now()-start
+        if show {
+            let .Some(piece) = vocabulary.get_view(id) else { fail bad("unrecognized model token") }
+            if id != 151645 { answer.push(piece) }
+            send(mut sender,"token","${telemetry}\"token_id\":$id,\"piece\":${q(piece)}")?
+            if id == 151645 { stop = "eos"; break }
+        } else { id = prompt[i+1] }
+        std.sys.Clock.sleep(std.time.Duration { ns: std.num.max(busy,40000000u64).to_i64() })
+    }
+    let elapsed = std.sys.Clock.now()-begin
+    let count = sender.seq-1
+    if single {
+        send(mut sender,"end","\"tokens\":$count,\"text\":${q(answer)},\"stop\":\"$stop\",\"elapsed_ns\":$elapsed,\"cuda_peak_bytes\":${weights.bytes}")?
+        return
+    }
+    let used0 = meter(a,true)?-e0
+    let used1 = meter(b,true)?-e1
+    send(mut sender,"end","\"tokens\":$count,\"text\":${q(answer)},\"stop\":\"$stop\",\"samples\":$samples,\"elapsed_ns\":$elapsed,\"energy_mj\":[$used0,$used1],\"peak_mw\":[$peak0,$peak1],\"combined_peak_mw\":$total,\"cuda_peak_bytes\":${weights.bytes}")?
+}
+pub fn produce() needs { Device, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { std.sys.IoError,std.json.Bad } {
+    let args = std.os.args()
+    check(file("/proc/sys/kernel/hostname")?.trim()==HOST && args.len()==1,"wrong host or arguments")?
+    if args[0]=="measure" { line(profile()?)?; return }
+    cuda(Device.nvinit())?
+    let count: [u32;1] = [0]
+    cuda(Device.count(mut count))?
+    let single = count[0]==1
+    check(single || count[0]==2,"expected one guest GPU or two physical GPUs")?
+    if hex(args[0],64) { line(gpu_report(board(0)?,0,args[0])?)?; return }
+    let probe = args[0].starts_with("probe-")
+    let run_id = if probe { args[0][6..args[0].len()].clone() } else { args[0].clone() }
+    check(hex(run_id,48) && (std.sys.Env.var("CUDA_VISIBLE_DEVICES")??"")=="0", "expected one CUDA device")?
+    if !single && !probe { idle()? }
+    let seed = try { std.crypto.ed25519_keygen()? } catch { _ => fail bad("key generation failed") }
+    let key = std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let sw = sha(profile()?)
+    let sender = Sender { run:move run_id,probe,single,seed,sw:sw.clone(),key:key.clone() }
+    let mode = if single { "\"deployment\":\"snp-h200\"" } else { "\"limits_mw\":[600000,600000]" }
+    let fields = "\"source_key\":\"$key\",\"host\":\"$HOST\",\"model\":\"$MODEL\",\"revision\":\"$REV\",\"prompt\":${q(PROMPT)},\"max_tokens\":64,\"engine\":\"Blood Qwen3 BF16\",\"gpu_index\":0,\"gpu_name\":\"$GPU\",\"cuda_devices\":1,$mode,\"software\":\"$sw\""
+    send(mut sender,"start",fields)?
+    if probe { return }
+    generate(mut sender,"/home/tenant/.cache/huggingface/hub/models--Qwen--Qwen3-8B/snapshots/$REV",single)?
+}

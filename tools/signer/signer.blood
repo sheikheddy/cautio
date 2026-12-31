@@ -1,0 +1,196 @@
+namespace signer
+
+// The CLI has no enrollment, import, export or file-key fallback.
+priv extern service Apple {
+    @objc_class("LAContext") fn auth() -> objc.ObjcClass
+    @objc("new") fn new(cls: objc.ObjcClass) -> objc.Retained<objc.AnyObj>
+    @objc("invalidate") fn invalidate(ctx: objc.Id<objc.AnyObj>)
+    @objc("evaluatePolicy:localizedReason:reply:")
+    fn evaluate(ctx: objc.Id<objc.AnyObj>, policy: i64, reason: u64, reply: objc.ObjcBlock<fn(u8,u64)->()>)
+    @objc_block("repeatable") fn block(f: (u8,u64)->()) -> objc.ObjcBlock<fn(u8,u64)->()>
+    fn sem(value: i64) -> u64 = "dispatch_semaphore_create";
+    fn signal(s: u64) -> i64 = "dispatch_semaphore_signal";
+    fn wait(s: u64, until: u64) -> i64 = "dispatch_semaphore_wait";
+    fn drop_sem(s: u64) = "dispatch_release";
+    fn reason(alloc:u64,s:std.ffi.CStr,encoding:u32) -> u64 = "CFStringCreateWithCString";
+    fn data(alloc:u64,bytes:[u8]) -> u64 = "CFDataCreate";
+    fn length(data:u64) -> i64 = "CFDataGetLength";
+    fn pointer(data:u64) -> std.ffi.Ptr<u8> = "CFDataGetBytePtr";
+    fn free(obj:u64) = "CFRelease";
+    fn lookup(scope:i64,name:std.ffi.CStr) -> std.ffi.Ptr<u64> = "dlsym";
+    fn cert(alloc:u64,data:u64) -> u64 = "SecCertificateCreateWithData";
+    fn identity(list:u64, cert:u64, @ptr mut out:[u64]) -> i32 = "SecIdentityCreateWithCertificate";
+    fn key(id:u64, @ptr mut out:[u64]) -> i32 = "SecIdentityCopyPrivateKey";
+    fn public_key(key:u64) -> u64 = "SecKeyCopyPublicKey";
+    fn attributes(key:u64) -> u64 = "SecKeyCopyAttributes";
+    fn value(dict:u64,k:u64) -> u64 = "CFDictionaryGetValue";
+    fn number(obj:u64, kind:i64, @ptr mut out:[i32]) -> u8 = "CFNumberGetValue";
+    fn supported(key:u64, op:i64, algorithm:u64) -> u8 = "SecKeyIsAlgorithmSupported";
+    fn sign(key:u64, alg:u64, data:u64, err:u64) -> u64 = "SecKeyCreateSignature";
+    fn verify(pubkey:u64, alg:u64, data:u64, sig:u64, err:u64) -> u8 = "SecKeyVerifySignature";
+}
+priv fn require(ok: bool) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(.Denied,"signer rejected input or identity") }
+}
+priv fn authorize() -> bool needs { Apple,objc.BlockRuntime,objc.ObjcArc } {
+    let done = Apple.sem(0)
+    if done==0 { return false }
+    defer Apple.drop_sem(done)
+    let success = Apple.sem(0)
+    if success==0 { return false }
+    defer Apple.drop_sem(success)
+    let reason = Apple.reason(0,c"Authorize one Cautio checkpoint receipt signature.",0x08000100)
+    if reason==0 { return false }
+    defer Apple.free(reason)
+    let reply = Apple.block() { granted, error =>
+        if granted==1 && error==0 { let _ = Apple.signal(success) }
+        let _ = Apple.signal(done)
+    }
+    defer objc.block_release(move reply)
+    let ctx = Apple.new(Apple.auth())
+    defer objc.release(move ctx)
+    objc.with_id(ctx) { id =>
+        Apple.evaluate(id,2,reason,reply)
+        let _ = Apple.wait(done,18446744073709551615u64)
+        Apple.invalidate(id)
+    }
+    Apple.wait(success,0)==0
+}
+priv fn chain(path:str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    require(st.kind is .File && st.nlink==1 && st.len>0 && st.len<=65536 && st.mode&18==0)?
+    let bytes = std.sys.Fs.read_exact_at(fd,0,st.len)?
+    require(std.sys.Fs.stat_fd(fd)?==st && std.sys.Fs.stat(path)?==st)?
+    bytes
+}
+priv fn der(pem:Vec<u8>) -> Vec<u8> fails { std.sys.IoError } {
+    let begin = "-----BEGIN CERTIFICATE-----"
+    let s = std.text.from_utf8(pem)??""
+    // Only the first certificate selects the identity. Still check the entire
+    // envelope so unrelated data or a truncated intermediate cannot ride along.
+    require(s.starts_with(begin))?
+    let leaf = Vec.new<u8>()
+    let inside = false
+    let body = ""
+    for row in s.lines() {
+        let value = row.trim()
+        if !inside {
+            if value.is_empty() { continue }
+            require(value==begin)?
+            inside = true
+        } else if value=="-----END CERTIFICATE-----" {
+            let bytes = std.enc.base64_decode_vec(body,.Standard)??[]
+            require(!bytes.is_empty())?
+            if leaf.is_empty() { leaf = move bytes }
+            body = ""
+            inside = false
+        } else {
+            require(!value.contains("-----"))?
+            body.push(value)
+        }
+    }
+    require(!inside && !leaf.is_empty())?
+    leaf
+}
+priv fn constant(name:std.ffi.CStr) -> u64 needs { Apple,std.Unsafe } fails { std.sys.IoError } {
+    let ptr = Apple.lookup(-2,name)
+    require(!ptr.is_null())?
+    let value = ptr.read()
+    require(value!=0)?
+    value
+}
+priv fn sign(key:u64,msg:[u8]) -> Vec<u8> needs { Apple,std.Unsafe } fails { std.sys.IoError } {
+    let alg = constant(c"kSecKeyAlgorithmECDSASignatureMessageX962SHA384")?
+    let attrs = Apple.attributes(key)
+    require(attrs!=0)?
+    defer Apple.free(attrs)
+    let size = Apple.value(attrs,constant(c"kSecAttrKeySizeInBits")?)
+    let bits: [i32;1] = [0]
+    require(size!=0 && Apple.number(size,3,mut bits)==1 && bits[0]==384 && Apple.supported(key,0,alg)==1)?
+    let data = Apple.data(0,msg)
+    require(data!=0)?
+    defer Apple.free(data)
+    let sig = Apple.sign(key,alg,data,0)
+    require(sig!=0)?
+    defer Apple.free(sig)
+    let pk = Apple.public_key(key)
+    require(pk!=0)?
+    defer Apple.free(pk)
+    require(Apple.verify(pk,alg,data,sig,0)==1)?
+    let n = Apple.length(sig)
+    let p = Apple.pointer(sig)
+    require(n>0 && n<=128 && !p.is_null())?
+    let out = Vec.new<u8>()
+    for i in 0..n.to_u64() { out.push(p.read_at(i)) }
+    out
+}
+priv fn arguments(a:Vec<str>) -> bool {
+    if a.len()!=4 || a[0]!="--reserve-size" || a[2]!="--alg" || a[3]!="es384" { return false }
+    let n = std.num.parse_u64(a[1])??0
+    n>0 && n<=131072
+}
+priv fn execute() needs { Apple,objc.BlockRuntime,objc.ObjcArc,std.Unsafe,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio } fails { std.sys.IoError } {
+    require(arguments(std.os.args()))?
+    let dir = std.path.parent(std.sys.Fs.resolve(std.sys.Process.self_path()?)?)??""
+    let pem = chain("$dir/chain.pem")?
+    require(pem==chain("chain.pem")?)?
+    let bytes = der(pem)?
+    let msg = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut msg)?>0 { require(msg.len()<=65536)? }
+    require(!msg.is_empty())?
+    let data = Apple.data(0,bytes)
+    require(data!=0)?
+    defer Apple.free(data)
+    let cert = Apple.cert(0,data)
+    require(cert!=0)?
+    defer Apple.free(cert)
+    require(authorize())?
+    let id: [u64;1] = [0]
+    let key: [u64;1] = [0]
+    require(Apple.identity(0,cert,mut id)==0 && id[0]!=0)?
+    defer Apple.free(id[0])
+    require(Apple.key(id[0],mut key)==0 && key[0]!=0)?
+    defer Apple.free(key[0])
+    std.sys.Stdio.write_out(sign(key[0],msg)?)?
+}
+pub fn main() needs { std.sys.Env,std.sys.Process,std.sys.Fs,std.sys.Stdio } {
+    provide { Apple,objc.BlockSys,objc.DarwinBlockRuntime,objc.Runtime,objc.TryRuntime,objc.ArcRuntime,objc.DarwinArc,std.Unsafe } {
+        try { execute()? } catch { _ => {
+            std.sys.Stdio.eprintln("Cautio signing authorization or identity check failed.")
+            std.sys.Process.exit(1)
+        } }
+    }
+}
+test "signer accepts only bounded ES384 requests" {
+    assert arguments(["--reserve-size","131072","--alg","es384"])
+    for n in ["0","-1","131073","92233720368547758080"] { assert !arguments(["--reserve-size",n.clone(),"--alg","es384"]) }
+    assert !arguments(["--reserve-size","8192","--alg","es256"])
+    assert (try der(std.bytes.of_str("bogus"))).is_err()
+}
+
+priv extern service Fixture {
+    fn size(alloc:u64,kind:i64,@ptr value:[i32])->u64 = "CFNumberCreate";
+    fn dict(alloc:u64,@ptr keys:[u64],@ptr values:[u64],n:i64,k:u64,v:u64)->u64 = "CFDictionaryCreate";
+    fn generate(attributes:u64,error:u64)->u64 = "SecKeyCreateRandomKey";
+}
+test "temporary nonpersistent keys sign P384 and reject P256" {
+    provide { Apple,Fixture,std.Unsafe } {
+        let names: [u64;2] = [constant(c"kSecAttrKeyType")?,constant(c"kSecAttrKeySizeInBits")?]
+        let ec = constant(c"kSecAttrKeyTypeECSECPrimeRandom")?
+        for n in [256i32,384i32] {
+            let size = Fixture.size(0,3,[n])
+            assert size!=0
+            defer Apple.free(size)
+            let attrs = Fixture.dict(0,names,[ec,size],2,0,0)
+            assert attrs!=0
+            defer Apple.free(attrs)
+            let key = Fixture.generate(attrs,0)
+            assert key!=0
+            defer Apple.free(key)
+            if n==384 { assert sign(key,"temporary Cautio fixture")?.len()>90 }
+            else { assert (try sign(key,"temporary Cautio fixture")).is_err() }
+        }
+    }
+}

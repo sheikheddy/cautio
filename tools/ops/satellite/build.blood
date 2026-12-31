@@ -1,0 +1,149 @@
+namespace ops
+priv const BUILDER:str="sha256:be9ec1aeef39730f386276c0d96aa59aa44ce0fe960363fc8b1916abf60d93b7"
+priv const BLOOD_MAC:str="ebe937efe9b4639d2767c8978a81a69ca41f9a3b7ffab14624a953df24d551c4"
+priv const ALPINE:str="alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
+priv fn builder(dir:str,move args:Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let id=run(".","/usr/bin/id",["-u"])?.trim()
+    let group=run(".","/usr/bin/id",["-g"])?.trim()
+    let cmd:Vec<str>=["run","--rm","--pull=never","--network","none","--cap-drop","ALL","--security-opt","no-new-privileges","-u","$id:$group","-v","$dir:/build",BUILDER]
+    for a in args { cmd.push(a.clone()) }
+    let job=command(".","docker",move cmd)
+    job.timeout_ns=3600000000000
+    log_exec(job)?
+}
+priv fn flight_tools() needs { std.sys.Process,std.sys.Fs,std.sys.Env } fails { std.sys.IoError } {
+    let img=env("CAUTIO_BUILD_IMAGE")
+    need((img=="" || img==BUILDER) && run(".","docker",["image","inspect",BUILDER,"--format","{{.Id}}"])?.trim()==BUILDER,"load the reviewed image")?
+    pin(run(".","/usr/bin/which",["blood"])?.trim(),BLOOD_MAC)?
+    call(".","/usr/bin/shasum",["-a","256","-c",".github/ci/manifests.sha256"])?
+}
+priv fn arm_compile(dir:str,name:str,ir:str) needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
+    put("$dir/$name.ll",ir)?
+    tool(dir,"/usr/bin/clang",["--target=armv7-unknown-linux-musleabihf","-mcpu=cortex-a9","-mfpu=vfpv3-d16",
+        "-mfloat-abi=hard","-fno-pie","-Wno-override-module","-ffunction-sections","-fdata-sections","-Oz","-c","$name.ll","-o","$name.o"])?
+}
+priv fn ir_literal(key:str,data:[u8],s:str)->str fails { std.sys.IoError } {
+    let raw="[${key.len()+1} x i8] c\"$key\\00\""
+    need(s.split(raw).len()==2,"missing or duplicate ARM literal $key")?
+    let digits="0123456789ABCDEF"
+    let out="[${data.len()+1} x i8] c\""
+    for b in data {
+        out.push_byte(92)
+        let high = b.to_u64()>>4
+        let low = b.to_u64()&15
+        out.push(digits[high..high+1])
+        out.push(digits[low..low+1])
+    }
+    out.push("\\00\"")
+    s.replace(raw,out)
+}
+// Blood 0.0.22 has no Linux ARMv7 backend. Use the 32-bit scalar IR and
+// expose only the primitive musl/WASI ABI. The runtime and entry shards are
+// never linked. Unresolved references fail the static link.
+priv fn retarget(ir:str,entry:str)->str fails { std.sys.IoError } {
+    let out=""
+    let count=0u64
+    let finish_key=""
+    for l in ir.lines() {
+        if l.starts_with("target ") { continue }
+        if l.starts_with("attributes #0 = ") { out.push("attributes #0 = { nounwind }\n"); continue }
+        if l.starts_with("define internal fastcc ") && l.contains("flight_flight.") {
+            let name=l.split("flight_flight.")[1].split("$$")[0].clone()
+            let sym=if name==entry { "main" } else if entry=="host" && name=="write_guest" { "w2c_wasi__snapshot__preview1_fd_write" } else if entry=="host" && name=="finish" { "w2c_wasi__snapshot__preview1_proc_exit" } else { "" }
+            if sym!="" {
+                let key=l.split("@")[1].split("(")[0].clone()
+                if name=="finish" { finish_key=key.clone() }
+                out.push(l.replace("internal fastcc","ccc").replace(key,sym))
+                out.push("\n")
+                count+=1
+                continue
+            }
+        }
+        out.push(l)
+        out.push("\n")
+    }
+    need(count==(if entry=="host" {3u64} else if entry=="std" {0u64} else {1u64}),"unexpected ARM symbols")?
+    // The source root calls each entry to keep it reachable. Drop that root
+    // before retargeting, including its internal fastcc calls.
+    if finish_key!="" { out=out.replace("call fastcc i8 @$finish_key","call ccc i8 @w2c_wasi__snapshot__preview1_proc_exit") }
+    let parts=out.split("define hidden fastcc i8 @blood$$flight_flight.main$$")
+    if entry=="std" { return out }
+    need(parts.len()==2,"unexpected flight root")?
+    let rest=parts[1].split("\n}\n")
+    need(rest.len()>1,"invalid root definition")?
+    "${parts[0]}${std.text.join(rest.slice(1,rest.len()),"\n}\n")}"
+}
+priv fn flight_ir(dir:str)->str needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    let command_path=run(".","/usr/bin/which",["blood"])?.trim()
+    call("satellite/arm",command_path,["check","--frozen"])?
+    let _=run("satellite/arm","/usr/bin/env",["BLOOD_CPU=-mno-simd128",command_path.clone(),"build","--target","wasm32-unknown","--emit","ir","--frozen","-o","$dir/ir"])?
+    let leaf=""
+    let constants=""
+    let shards=Vec.new<str>()
+    for f in std.sys.Fs.list("$dir/ir")? { shards.push(f.name.clone()) }
+    shards.sort()
+    for part in shards {
+        if part.ends_with("-entry.ll") || part.contains("-const_shard_") {
+            for row in read("$dir/ir/$part")?.lines() {
+                if row.starts_with("@.fn_") && row.contains(" = hidden unnamed_addr constant ") || row.starts_with("@qconst_val_") && row.contains(" = hidden constant [8 x i32]") {
+                    constants.push("$row\n")
+                }
+            }
+        }
+        if part.ends_with("-shard_0.ll") { leaf=read("$dir/ir/$part")? }
+        if part.ends_with("-shard_std_1.ll") {
+            let ir=read("$dir/ir/$part")?
+            need(ir.contains("@__blood_sha256_scalar") && !ir.contains("@llvm.wasm"),"scalar code required")?
+            arm_compile(dir,"scalar",retarget(ir,"std")?)?
+        }
+    }
+    arm_compile(dir,"constants",constants)?
+    need(leaf!="","missing flight module")?
+    leaf
+}
+priv fn link_arm(dir:str,entry:str,ir:str) needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    arm_compile(dir,entry,retarget(ir,entry)?)?
+    let args:Vec<str>=["arm-linux-gnueabihf-gcc","-nostdlib","-static","-no-pie","-s","-Wl,--gc-sections,-z,noexecstack,-z,separate-code,-u,abort",
+        "-o",if entry=="host" {"cautio-arm"} else if entry=="launch" {"run"} else if entry=="transfer" {"inject"} else {"reader"},"/arm/lib/crt1.o","/arm/lib/crti.o","$entry.o","scalar.o","constants.o"]
+    for trap in ["bounds_check","integer_overflow","requires_violation","division_by_zero","shift_out_of_range","invalid_cast"] {
+        args.push("-Wl,--defsym=__blood_trap_${trap}_id=abort")
+    }
+    if entry=="host" {
+        for i in 0..48 { args.push("payload_$i.o") }
+        for n in ["impl","mem-impl","exceptions-impl"] { args.push("wasm-rt-$n.o") }
+    }
+    for opt in ["-Wl,--start-group","/arm/lib/libc.a","-lgcc","-Wl,--end-group","/arm/lib/crtn.o"] { args.push(opt.clone()) }
+    builder(dir,move args)?
+}
+priv fn wasm(dir:str,profile:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env } fails { std.sys.IoError } {
+    let ld=env("BLOOD_WASM_LD")
+    if ld=="" {
+        let sys=run(".","rustc",["--print","sysroot"])?.trim()
+        let host=run(".","rustc",["-vV"])?.split("host: ")[1].lines()[0].clone()
+        ld="$sys/lib/rustlib/$host/bin/gcc-ld/wasm-ld"
+    }
+    pin(ld,"3e2fd62d322a50e7c575dd26a190afd34eebb07298d76469ea5d81e121f1b46d")?
+    pin("${std.path.parent(ld)??"."}/../rust-lld","947debc3ed98a5cf012f06c0854f67fe454e1cabe488e7fd6c00510c6d882835")?
+    let entry=if profile=="scan" { "cautio.pretty_scan.main" } else { "cautio.pretty.main" }
+    call(".","blood",["check","--frozen"])?
+    call(".","/usr/bin/env",["BLOOD_CPU=-mno-simd128","BLOOD_WASM_LD=$ld","blood","build",entry,"--target","wasm32-wasip1","--release","--frozen","--opt=s","-o","$dir/cautio.wasm"])?
+    builder(dir,["wasm2c","--num-outputs=48","--no-debug-names","-n","cautio","cautio.wasm","-o","payload.c"])?
+    let args:Vec<str>=["arm-linux-gnueabihf-gcc","-Os","-mcpu=cortex-a9","-mfpu=vfpv3-d16","-mfloat-abi=hard","-fno-pie",
+        "-fno-strict-aliasing","-nostdinc","-isystem","/arm/include","-isystem","/usr/lib/gcc-cross/arm-linux-gnueabihf/14/include",
+        "-I/usr/src/wasm2c","-DNDEBUG","-ffunction-sections","-fdata-sections","-fstack-protector-strong","-c"]
+    for i in 0..48 { args.push("payload_$i.c") }
+    for n in ["impl","mem-impl","exceptions-impl"] { args.push("/usr/src/wasm2c/wasm-rt-$n.c") }
+    builder(dir,move args)?
+}
+priv fn build_flight(dir:str,name:str,profile:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    flight_tools()?
+    need(valid_name(name) && (profile=="scan" || profile=="compare"),"invalid package ID/profile")?
+    wasm(dir,profile)?
+    let ir=flight_ir(dir)?
+    link_arm(dir,"host",ir_literal("@TRANSCRIPT@",transcript(profile)?,ir)?)?
+    let binary="$dir/cautio-arm"
+    let digest=sha(safe(binary,14803392)?)
+    link_arm(dir,"launch",ir_literal("expected_arm='@ARM_SHA256@'","expected_arm='$digest'",ir)?)?
+    package_build(name,binary,profile)?
+    emit(sha(safe("satellite/dist/$name.tar.gz",25000000)?))?
+}

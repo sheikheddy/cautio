@@ -1,0 +1,30 @@
+namespace launcher
+priv extern service Darwin {
+    fn env(@ptr key:[u8],@ptr value:[u8],replace:i32)->i32 = "setenv";
+    fn argv()->std.ffi.Ptr<u64> = "_NSGetArgv";
+    fn exec(@ptr program:[u8],argv:u64)->i32 = "execv";
+}
+priv fn set(key:str,value:str) needs {Darwin} fails {std.sys.IoError} {
+    if Darwin.env("$key\0","$value\0",1)!=0 {fail std.sys.io(.Invalid,key)}
+}
+priv fn allowed(name:str)->bool { name=="openssl" || name=="cautio" }
+pub fn main() needs {std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    let path=std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    let dir=std.path.parent(path)??""
+    let name=path[dir.len()+1..path.len()]
+    if !allowed(name) {fail std.sys.io(.Invalid,path)}
+    provide {Darwin,std.Unsafe} {
+        if name=="openssl" { set("OPENSSL_CONF","$dir/ssl/openssl.cnf")? }
+        else {
+            set("CAUTIO_OPENSSL","$dir/openssl")?
+            set("CAUTIO_C2PATOOL","$dir/bin/c2patool")?
+            set("CAUTIO_PDFTOTEXT","$dir/bin/pdftotext")?
+        }
+        let args=Darwin.argv()
+        if !args.is_null() { let _=Darwin.exec("$dir/bin/$name\0",args.read()) }
+        fail std.sys.io(.Invalid,path)
+    }
+}
+test "review launcher only dispatches named tools" {
+    assert allowed("cautio") && allowed("openssl") && !allowed("../openssl") && !allowed("sign")
+}

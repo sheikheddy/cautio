@@ -25,7 +25,7 @@ priv fn remove_stamp(mut db: bsqlite.Database, stamp: str) needs { std.sys.Fs } 
 // Keep the same rowid across the metadata and full-text tables. Bound values
 // let us index large pages without building SQL strings from captured data.
 priv fn write_changes(target: str, existing: bool, archive: str, changes: Map<str, i64>, removed: Map<str, i64>)
-    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, bsqlite.Error } {
+    needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError, bsqlite.Error } {
     let db = bsqlite.Database.open_rw(target)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(id UNINDEXED,body,tokenize='trigram'); CREATE TABLE IF NOT EXISTS scanned(stamp TEXT PRIMARY KEY,mtime INTEGER); BEGIN")?
@@ -57,19 +57,21 @@ priv fn write_changes(target: str, existing: bool, archive: str, changes: Map<st
     }
     let _ = db.exec("COMMIT")?
 }
-priv fn refresh_locked(archive: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+priv fn refresh_locked(archive: str, dir: str) needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
     let index = "$dir/text.sqlite3";
     let existing = std.sys.Fs.exists(index)?;
-    if existing && !(std.sys.Fs.stat(index)?.kind is .File) { fail std.sys.io(.Invalid, index); }
+    if existing { published_index(index)?; }
     let old = if existing { previous(index)? } else { Map.new<str, i64>() };
     let changes = Map.new<str, i64>();
-    for entry in std.sys.Fs.list(archive)? {
+    let budget = WalkBudget { remaining: 100000 };
+    for entry in walk_entries(archive, 0, mut budget)? {
+        if entry.kind is .Symlink && snapshot_stamp(entry.name) { fail check_error("linked snapshot directory"); }
         if !(entry.kind is .Dir) { continue; }
         let stamp = entry.name;
         let path = "$archive/$stamp/index.json";
         if !std.sys.Fs.exists(path)? { continue; }
         let st = std.sys.Fs.stat(path)?;
-        if !(st.kind is .File) { continue; }
+        if !(st.kind is .File) || !snapshot_stamp(stamp) { fail check_error("invalid capture metadata path"); }
         let ns = st.modified.ns;
         if old.remove(stamp) != .Some(ns) { changes.insert(stamp.clone(), ns); }
     }
@@ -82,29 +84,35 @@ priv fn refresh_locked(archive: str, dir: str) needs { std.sys.Fs, std.sys.Proce
     let tmp = std.r#test.TempDir.new_in(dir, "cautio")?;
     defer std.r#test.TempDir.close_quiet(move tmp);
     let stage = std.r#test.TempDir.path(tmp);
+    private_dir(stage)?;
     let target = "$stage/text.sqlite3";
     if existing { let _ = std.sys.Fs.copy_file(index, target)?; }
     write_changes(target, existing, archive, changes, old)?;
     let fd = std.sys.Fs.open(target, .ReadWriteNoFollow)?;
     defer std.sys.Fs.close_quiet(move fd);
     std.sys.set_file_mode(fd, 384u32)?;
+    private_file(target)?;
     std.sys.Fs.rename(target, index)?;
     std.sys.Stdio.write_out("Full-text index published. Updated $updated, removed $removed.\n")?;
 }
 
-priv fn refresh_in(root_in: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+priv fn archive_directory(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let archive = "$root/data/archive"
+    if std.sys.Fs.resolve(archive)? != archive || !(std.sys.Fs.stat(archive)?.kind is .Dir) {
+        fail check_error("expected a local data/archive directory without symlinks")
+    }
+    archive
+}
+
+priv fn refresh_in(root_in: str) needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
     let root = std.sys.Fs.resolve(root_in)?;
-    let archive = std.sys.Fs.resolve("$root/data/archive")?;
-    if !(std.sys.Fs.stat(archive)?.kind is .Dir) { fail std.sys.io(.NotDir, archive); }
+    let archive = archive_directory(root)?;
     let dir = "$root/automation/search";
-    std.sys.Fs.make_dir_all("$root/automation")?;
+    if !std.sys.Fs.exists("$root/automation")? { std.sys.Fs.create_dir_mode("$root/automation", 448u32)?; }
+    if !(std.sys.Fs.stat("$root/automation")?.kind is .Dir) { fail check_error("unsafe automation directory"); }
     if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448u32)?; }
-    if !(std.sys.Fs.stat(dir)?.kind is .Dir) { fail std.sys.io(.NotDir, dir); }
+    private_dir(dir)?;
     std.sys.Fs.with_lock("$dir/build.lock", .ExclusiveNonBlocking, || {
         refresh_locked(archive, dir)?
     })?;
-}
-
-priv fn refresh() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
-    refresh_in(archive_root())?;
 }

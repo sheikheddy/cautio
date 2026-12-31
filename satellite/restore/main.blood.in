@@ -1,0 +1,27 @@
+namespace ops
+priv fn reject(s:str) -> std.sys.IoError { std.sys.io(.Invalid,s) }
+priv fn need(ok:bool,s:str) fails { std.sys.IoError } { if !ok { fail reject(s) } }
+priv fn sha(bytes:[u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+priv fn utf(bytes:[u8])->str fails { std.sys.IoError } {
+    try { std.text.from_utf8_slice(bytes)? } catch { _ => fail reject("invalid UTF8") }
+}
+priv fn abs(p:str)->str needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.resolve(p)? }
+priv fn safe(p:str,max:u64)->Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(p,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    need(st.kind is .File && st.nlink==1 && st.len<=max,"invalid input $p")?
+    let data = std.sys.Fs.read_exact_at(fd,0,st.len)?
+    need(std.sys.Fs.stat_fd(fd)?==st && std.sys.Fs.stat(p)?==st,"changed $p")?
+    data
+}
+pub fn main() needs { std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    let a=std.os.args()
+    if a.len()==4 && a[0]=="verify-image" { verify_image(a[1],a[2],a[3])?; return }
+    if a.len()>=5 && a[0]=="recover" {
+        let counts=recover(a[1],a[2],a[3],a.slice(4,a.len()))?
+        std.sys.Stdio.write_out("${std.json.encode(counts)}\n")?
+        return
+    }
+    fail reject("expected recover or verify-image")
+}

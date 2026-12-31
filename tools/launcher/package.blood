@@ -1,0 +1,1 @@
+Package { name:"launcher", entry:"launcher.main", ffi:Ffi { symbols:["setenv","execv","_NSGetArgv"] } }

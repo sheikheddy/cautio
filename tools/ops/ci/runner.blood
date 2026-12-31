@@ -1,0 +1,160 @@
+namespace ops
+priv fn descriptor_suite(tmp:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let pkg="$tmp/descriptor"
+    mkdir(pkg)?
+    let body=read("package.blood")?.split("ffi: .Some")
+    need(body.len()==2,"unexpected FFI manifest")?
+    put("$pkg/package.blood","Package {name:\"cautio\",entry:\"cautio.main\",ffi: .Some${body[1]}")?
+    copy("access.blood","$pkg/access.blood")?
+    let enum_text=read("paths.blood")?.split("priv enum AccessPolicy")
+    need(enum_text.len()==2,"missing access policy")?
+    put("$pkg/main.blood","${read(".github/ci/fd_test.blood.in")?}\n@derive(Copy)\npriv enum AccessPolicy${enum_text[1].split("priv fn check_mac_access")[0]}")?
+    call(pkg,"blood",["check"])?
+    call(pkg,"blood",["build","-o","$tmp/fd"])?
+    let n=0u64
+    for rules in ["","deny write","allow read","allow write","deny delete,allow read","deny delete,allow write"] {
+        let p="$tmp/acl$n"
+        put(p,"")?
+        defer clear_acl(p)?
+        if rules!="" {for entry in rules.split(",") {acl(p,entry)?}}
+        let expected=if n<=1 {"1 1"} else if n%2==0 {"0 1"} else {"0 0"}
+        need(run(tmp,"$tmp/fd",[p.clone()])?==expected,"bad descriptor ACL $rules")?
+        n+=1
+    }
+    emit("PASS 6 descriptor policies")?
+}
+priv fn stale(a:Vec<str>) needs { std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    let dir=env("CAUTIO_CACHE_DIR")
+    if a[0]=="index" {
+        mkdir(dir)?
+        put("$dir/text.sqlite3","sample")?
+    } else if a[0]=="search" && a.len()==3 {
+        if a[1]=="checkpointXray" {emit("0\t1\t2\tseg-0073.txt")?}
+        if a[1]=="powerMeasure" {
+            for i in 0..128 {
+                let n=if i<10 {"000$i"} else if i<100 {"00$i"} else {"0$i"}
+                emit("0\t1\t2\tseg-$n.txt")?
+            }
+        }
+    }
+}
+priv fn source_allowed(path:str,raw:str)->bool {
+    for ext in [".py",".pyc",".rb",".rs",".swift",".sh",".c",".h",".js",".ts",".cpp",".go",".pl"] {if path.ends_with(ext) {return false}}
+    if raw.starts_with("#!") {return false}
+    for l in raw.lines() {
+        if l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ") || (l.starts_with("-----BEGIN ") && l.contains("PRIVATE KEY-----")) {return false}
+    }
+    true
+}
+priv const DEMO:str="docs/cautio.gif"
+priv fn pinned_demo(path:str,raw:[u8],pins:str)->bool {
+    if path!=DEMO {return false}
+    let expected="${sha(raw)}  $DEMO"
+    for row in pins.lines() {if row==expected {return true}}
+    false
+}
+priv fn snapshot_checkout(dest:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let root=abs(".")?
+    need(!dest.starts_with("$root/"),"snapshot must be outside checkout")?
+    let ignored=run(".","git",["--no-optional-locks","ls-files","-z","--cached","--ignored","--exclude-per-directory=.gitignore"])?
+    need(ignored=="","tracked ignored files")?
+    let files=run(".","git",["--no-optional-locks","ls-files","-z","--cached","--others","--exclude-standard"])?.split("\0")
+    files.sort()
+    let hash=std.crypto.Sha256.new()
+    let pins=read(".github/ci/manifests.sha256")?
+    mkdir(dest)?
+    for name in files {
+        if name=="" {continue}
+        if !exists(name)? {continue}
+        need(!name.starts_with("/") && !name.split("/").contains("..") && abs(name)?=="$root/$name","linked input $name")?
+        let raw=safe(name,33554432)?
+        if name==DEMO {need(pinned_demo(name,raw,pins),"unreviewed demo bytes")?}
+        else {need(source_allowed(name,utf(raw)?),"conflict, key or non-Blood source in $name")?}
+        let dst="$dest/$name"
+        let .Ok(parent)=try std.path.parent(dst) else { fail reject("missing snapshot parent") }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(dst,raw)?
+        hash.update("$name\0")
+        hash.update(std.crypto.sha256(raw))
+    }
+    emit("Snapshot SHA-256 ${std.enc.hex_32(hash.finish())}")?
+    for workspace in [".","tools/ops"] {
+        let store="$workspace/.blood/pkgs"
+        if workspace=="." && !exists(store)? {continue}
+        need(abs(store)?==(if workspace=="." {"$root/.blood/pkgs"} else {"$root/$store"}),"linked package store")?
+        for pkg in std.sys.Fs.list(store)? { need(pkg.kind is .Dir && digest_text(pkg.name),"unreviewed package store")? }
+        std.sys.Fs.make_dir_all("$dest/$workspace/.blood")?
+        call(".","/bin/cp",["-R",store.clone(),"$dest/$workspace/.blood/"])?
+    }
+}
+priv fn run_ci(tmp:str,name:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    need(name=="native" || name=="portable","unknown CI suite")?
+    if name=="native" {mac()?}
+    if std.os.target() is .MacOs {pin(run(".","/usr/bin/which",["blood"])?.trim(),BLOOD_MAC)?}
+    let src="$tmp/source"
+    snapshot_checkout(src)?
+    mkdir("$tmp/home")?
+    let home=abs(env("HOME"))?
+    let cache=if env("BLOOD_PKG_CACHE")=="" {"$home/.cache/blood/pkgs"} else {env("BLOOD_PKG_CACHE")}
+    let bin=abs(std.sys.Process.self_path()?)?
+    let cmd=command(src,bin,["ci-inner",name.clone()])
+    if std.os.target() is .MacOs {
+        cmd=command(src,"/usr/bin/sandbox-exec",["-D","CHECKOUT=${abs(".")?}","-D","REAL_HOME=$home","-D","SCRATCH=$tmp",
+            "-p",read(".github/ci/ci.sb")?,bin.clone(),"ci-inner",name.clone()])
+    }
+    cmd.timeout_ns=2100000000000
+    cmd.env=.Some(["HOME=$tmp/home","TMPDIR=$tmp","CLANG_MODULE_CACHE_PATH=$tmp/clang","PATH=${env("PATH")}","BLOOD_PKG_CACHE=$cache",
+        "BLOOD_NO_VERDICT_CACHE=1","BLOOD_OFFLINE=1","CAUTIO_OPENSSL=relative","CAUTIO_C2PATOOL=relative"])
+    log_exec(cmd)?
+}
+priv fn suite(tmp:str,name:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    for row in read(".github/ci/manifests.sha256")?.lines() {
+        let pair=row.split("  ")
+        need(pair.len()==2 && digest_text(pair[0]),"malformed CI pin")?
+        pin(pair[1],pair[0])?
+    }
+    let workflow=read(".github/workflows/ci.yml")?
+    need((try yaml.parse(workflow)).is_ok(),"workflow YAML")?
+    if name=="portable" {
+        // A source-only snapshot has no accepted head for frozen test discovery.
+        for dir in ["tools/ops","satellite/arm"] {
+            if exists("$dir/package.lock")? {call(dir,"blood",["pkg","fetch","--offline","--frozen"])?}
+            call(dir,"blood",["check"])?
+            lint(dir)?
+            reviewed(dir)?
+        }
+        emit("PASS portable")?
+        return
+    }
+    need(name=="native","bad CI suite")?
+    mac()?
+    descriptor_suite(tmp)?
+    for dir in workspaces() {
+        if exists("$dir/package.lock")? {call(dir,"blood",["pkg","fetch","--offline","--frozen"])?}
+        call(dir,"blood",["check"])?
+        emit("Checked $dir")?
+        lint(dir)?
+        reviewed(dir)?
+        if dir=="satellite/arm" {continue}
+        let exe=if dir=="." {"$tmp/cautio"} else if dir=="benchmarks" {"$tmp/benchmark"} else if dir=="tools/signer" {"$tmp/ci-signer"} else if dir=="tools/launcher" {"$tmp/launcher"} else {"$tmp/ci-ops"}
+        call(dir,"blood",["build","--frozen","-o",exe.clone()])?
+        emit("$dir ${sha(safe(exe,67108864)?)}")?
+    }
+    replica_suite(tmp,"$tmp/ci-ops")?
+    call(".","$tmp/ci-ops",["cli-suite","$tmp/cautio"])?
+    double_at("$tmp/ci-stale")?
+    let bad=std.sys.run_bytes(command(tmp,"$tmp/benchmark",["telemetry","$tmp/ci-stale"]),65536)?
+    need(!(bad.status is .Code {code:0}) && utf(bad.stderr)?.contains("wrong hit count for search checkpointXray"),"stale result accepted")?
+    let msg=run(tmp,"$tmp/benchmark",["telemetry","$tmp/cautio"])?
+    need(msg.contains("Equal-size refresh verified") && msg.contains("Peak child RSS"),"incomplete telemetry")?
+    emit("PASS native")?
+}
+test "CI refuses non-Blood code, keys and merge markers" {
+    let pins="${sha("sample")}  $DEMO\n"
+    assert pinned_demo(DEMO,"sample",pins)
+    assert !pinned_demo(DEMO,"changed",pins) && !pinned_demo("other.gif","sample",pins)
+    assert !pinned_demo(DEMO,"sample","${pins.trim()}x")
+    assert source_allowed("ok.blood","namespace ok")
+    assert !source_allowed("bad.py","") && !source_allowed("run","#!/bin/sh\n")
+    assert !source_allowed("key","-----BEGIN TEST PRIVATE KEY-----\n") && !source_allowed("a","<<<<<<< conflict")
+}

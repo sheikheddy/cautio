@@ -1,0 +1,65 @@
+namespace bench
+
+priv fn bad(message: str) -> std.sys.IoError { std.sys.io(.Invalid, message) }
+priv fn check(ok: bool, message: str) fails { std.sys.IoError } { if !ok { fail bad(message) } }
+priv fn sha(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+priv fn text(data: [u8]) -> str fails { std.sys.IoError } {
+    try { std.text.from_utf8_slice(data)? } catch { _ => fail bad("invalid UTF-8") }
+}
+priv fn put(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(data))?
+}
+priv fn file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    text(std.sys.Fs.read(path)?)?
+}
+priv fn line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+priv fn run(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = std.sys.run_bytes(cmd, 4194304)?
+    if !(out.status is .Code { code: 0 }) || out.truncated || out.timed_out {
+        fail bad("helper failed ${cmd.program} ${std.text.from_utf8(out.stderr)??""}")
+    }
+    text(out.stdout)?
+}
+
+priv fn cli(a: Vec<str>,tmp: str) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { std.sys.IoError,std.json.Bad } {
+    if a.len()==6 && a[0]=="context" {
+        let n=try { std.num.parse_u64(a[4])? } catch { _=>fail bad("invalid byte budget") }
+        std.sys.Stdio.write_out(search_snapshot(tmp,a[5],verify(tmp,a[1],a[2],false)?,a[3],n)?)?
+        return
+    }
+    if a.len()==6 && a[0]=="audit" { audit(tmp,a)?; return }
+    if a.len()==3 && (a[0]=="verify" || a[0]=="verify-prefix") {
+        let c = verify(tmp,a[1],a[2],a[0]=="verify-prefix")?
+        line("Verified ${c.count} records, ${c.receipts.len()} checkpoints, complete=${c.done}, SHA-256 ${sha(c.raw)}")?
+        return
+    }
+    if (a.len()==5 || a.len()==7) && (a[0]=="review" || a[0]=="review-preflight") {
+        let p = approve(tmp,a.slice(5,a.len()),a[4])?
+        let c = review(tmp,a[1],a[3],ReviewPins { capture: a[2], policy: a[4] },p,a[0]=="review-preflight")?
+        if p.pin!="" {
+            line("Verified ${c.points.len()} H200 and SEV-SNP challenges under platform policy ${p.pin}. Complete=${c.done}")?
+            return
+        }
+        line("Verified software profile and ${c.points.len()} signed challenges. Hardware execution unverified.")?
+        return
+    }
+    if (a.len()==4 && a[0]=="measure") || (a.len()==7 && a[0]=="diagnose") ||
+       ((a.len()==7 || a.len()==9) && (a[0]=="preflight" || a[0]=="capture")) {
+        receive(tmp,a)?
+        return
+    }
+    fail bad("expected telemetry <cautio executable> or a stream operation")
+}
+pub fn main() needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+    let scratch = std.r#test.TempDir.with_prefix("cautio-blood")?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    let tmp = std.r#test.TempDir.path(scratch)
+    let a = std.os.args()
+    if a.len()==2 && a[0]=="telemetry" { provide { Resource } { telemetry(a[1],tmp)? }; return }
+    try { cli(std.os.args(),tmp)? } catch {
+        std.json.Bad {..} => fail bad("invalid JSON"),
+        std.sys.IoError {kind,path} => { std.sys.Stdio.eprintln(path); fail std.sys.io(kind,path) }
+    }
+}

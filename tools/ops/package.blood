@@ -1,0 +1,6 @@
+Package {
+    name: "ops"
+    entry: "ops.main"
+    deps: [Dep {name:"tar",source:.Blood},Dep {name:"toml",source:.Blood},Dep {name:"yaml",source:.Blood}]
+    ffi: Ffi { symbols: ["umask", "chmod"] }
+}

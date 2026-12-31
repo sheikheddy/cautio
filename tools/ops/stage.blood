@@ -1,0 +1,74 @@
+namespace ops
+priv fn launchers(tmp:str,dir:str) needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    call("tools/launcher","blood",["build","-o","$tmp/launcher"])?
+    for name in ["cautio","openssl"] {
+        copy("$tmp/launcher","$dir/$name")?
+        tool(dir,"/bin/chmod",["700",name.clone()])?
+        tool(dir,"/usr/bin/codesign",["--force","--sign","-","--options","runtime","--timestamp=none",name.clone()])?
+    }
+    need(isolated(dir,"$dir/openssl",["version"],[])?.starts_with("OpenSSL 4.1.1 "),"launcher version")?
+}
+priv fn stage(tmp:str,a:Vec<str>) needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    mac()?
+    let out=a[1]
+    need(out.starts_with("/") && !exists(out)?,"expected a new absolute output path")?
+    let dir="$tmp/runtime"
+    mkdir(dir)?
+    copy(a[4],"$tmp/poppler.tar.xz")?
+    pin("$tmp/poppler.tar.xz","1c15f3b4ce790e30bc3c4d32d98efb068a4d48701820ea377d257ced083be024")?
+    copy(a[2],"$tmp/cautio")?
+    hardened("$tmp/cautio")?
+    tool(a[3],"/bin/cp",["-R","bin","lib","ssl","receipt","OPENSSL-LICENSE.txt","$dir/"])?
+    verify_runtime(dir)?
+    tool(tmp,"/usr/bin/tar",["-xf","poppler.tar.xz"])?
+    let cmake="/opt/homebrew/bin/cmake"
+    let args:Vec<str>=["-S","poppler-26.12.0","-B","pdf-build","-DCMAKE_BUILD_TYPE=Release","-DCMAKE_CXX_FLAGS_RELEASE=-O1 -DNDEBUG",
+        "-DCMAKE_PREFIX_PATH=/opt/homebrew","-DCMAKE_INSTALL_PREFIX=/opt/homebrew","-DBUILD_SHARED_LIBS=OFF","-DBUILD_MANUAL_TESTS=OFF","-DFONT_CONFIGURATION=generic"]
+    for opt in ["CPP","GLIB","QT5","QT6","HARFBUZZ","LIBOPENJPEG","LIBJPEG","LIBCURL","NSS3","GPGME","LCMS","LIBTIFF","BOOST","BROTLI"] {
+        args.push("-DENABLE_$opt=OFF")
+    }
+    tool(tmp,cmake,move args)?
+    tool(tmp,cmake,["--build","pdf-build","--target","pdftotext","--parallel","5"])?
+    copy("$tmp/cautio","$dir/bin/cautio")?
+    copy("$tmp/pdf-build/utils/pdftotext","$dir/bin/pdftotext")?
+    copy("$tmp/poppler-26.12.0/COPYING","$dir/POPPLER-COPYING")?
+    tool(dir,"/usr/bin/codesign",["--force","--sign","-","--timestamp=none","bin/pdftotext"])?
+    for sub in ["bin","lib"] {
+        for item in std.sys.Fs.list("$dir/$sub")? {
+            let file="$sub/${item.name}"
+            tool(dir,"/bin/chmod",["700",file.clone()])?
+            tool(dir,"/usr/bin/codesign",["--verify","--strict",file.clone()])?
+        }
+    }
+    let libs=isolated(dir,"/usr/bin/otool",["-L","bin/pdftotext"],[])?
+    for name in ["openjp","harfbuzz","libcurl","libpoppler"] { need(!libs.contains(name),"unexpected library $name")? }
+    let version=command(dir,"$dir/bin/pdftotext",["-v"])
+    version.env=.Some(["PATH=$SYS"])
+    let result=std.sys.run_bytes(version,4096)?
+    need(result.status is .Code {code:0} && utf(result.stderr)?.contains("pdftotext version 26.12.0"),"wrong PDF converter")?
+    launchers(tmp,dir)?
+    sums(dir,["openssl","cautio","receipt/SHA256SUMS"])?
+    mkdir(out)?
+    tool(dir,"/bin/cp",["-R","bin","lib","ssl","receipt","OPENSSL-LICENSE.txt","POPPLER-COPYING","openssl","cautio","SHA256SUMS","$out/"])?
+}
+priv fn runtime_suite(tmp:str,source:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let _=inventory_json(source)?
+    let copydir="$tmp/runtime"
+    mkdir(copydir)?
+    tool(source,"/bin/cp",["-R","bin","lib","ssl","receipt","$copydir/"])?
+    verify_runtime(copydir)?
+    for f in ["receipt/Cargo.lock","bin/c2patool","lib/libcrypto.4.dylib","receipt/configuration.h","receipt/cargo-tree.txt","receipt/openssl-4.1.1.sha256"] {
+        let file="$copydir/$f"
+        remove(file)?
+        put(file,"changed")?
+        need((try verify_runtime(copydir)).is_err(),"modified runtime member $f")?
+        remove(file)?
+        copy("$source/$f",file)?
+        if f.starts_with("lib/") || f.starts_with("bin/") { perms(file,"700")? }
+    }
+    verify_runtime(copydir)?
+    remove("$copydir/receipt/SHA256SUMS")?
+    need((try verify_runtime(copydir)).is_err(),"missing runtime manifest")?
+    launchers(tmp,copydir)?
+    emit("PASS runtime inventory, file checks and OpenSSL launcher")?
+}

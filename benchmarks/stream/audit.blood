@@ -1,0 +1,102 @@
+namespace bench
+priv fn window(raw:str,query:str,budget:u64)->str fails { std.sys.IoError } {
+    check(query!="" && query.len()<=budget && budget<=65536 && !query.contains("\n") && !query.contains("\r") && !query.contains("\0"),"invalid query or budget")?
+    let end=0u64
+    let pos=0u64
+    for row in raw.lines() {
+        pos+=row.len()+1
+        if row.contains(query) { end=pos }
+    }
+    if end==0 { return "" }
+    let start=if end>budget {end-budget} else {0u64}
+    while start>0 && start<end && raw.byte(start-1)!=10 { start+=1 }
+    check(start<end,"budget cannot fit matching record")?
+    raw[start..end].clone()
+}
+priv fn search_snapshot(tmp:str,exe:str,c:Chain,term:str,limit:u64)->str needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
+    let expected=window(c.raw,term,limit)?
+    let path="$tmp/verified.jsonl"
+    put(path,c.raw)?
+    let cmd=std.sys.command(std.sys.Fs.resolve(exe)?)
+    cmd.args=["context",term.clone(),path,"$limit"]
+    cmd.timeout_ns=15000000000
+    let actual=run(cmd)?
+    check(actual==expected,"lookup differs from verified snapshot")?
+    expected
+}
+priv fn must_reject(tmp:str,dir:str,key:str) needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError } {
+    let response:Option<Chain>=try verify(tmp,dir,key,false)
+    check(response.is_none(),"accepted modified input")?
+}
+priv fn audit(tmp:str,a:Vec<str>) needs { std.sys.Fs,std.sys.Process,std.sys.Stdio } fails { std.sys.IoError,std.json.Bad } {
+    let current=verify(tmp,a[1],a[2],false)?
+    let previous=verify(tmp,a[3],a[4],false)?
+    check(previous.run!=current.run && current.count>10,"need two distinct, complete captures")?
+    let dir="$tmp/copy"
+    std.sys.Fs.create_dir_mode(dir,448)?
+    let snapshot_files=snapshot(a[1])?
+    for key in snapshot_files.keys() {
+        let .Some(bytes)=snapshot_files.get_view(key) else { fail bad("missing audit file") }
+        std.sys.Fs.write("$dir/$key",bytes.clone())?
+    }
+    let _=verify(tmp,dir,a[2],false)?
+    let rows=current.raw.lines()
+    let end=rows[rows.len()-1]
+    check(search_snapshot(tmp,a[5],current,"\"kind\":\"end\"",2048)?.ends_with("$end\n"),"missing end record")?
+    for row in rows {
+        let n=num(parse(row)?,"server_ns")?
+        let changed=row.replace("\"server_ns\":$n","\"server_ns\":${n^1}")
+        check(changed!=row && changed.len()==row.len(),"not a one-byte edit")?
+        let rejected=try { authenticate(current.key,changed,"")?; false } catch {
+            std.sys.IoError {kind:_,path} => path=="bad source signature",
+            std.json.Bad {..} => false
+        }
+        check(rejected,"one-byte edit did not fail signature check")?
+    }
+    line("Rejected one-byte timestamp edits in all ${rows.len()} signed records")?
+    let path="$dir/events.jsonl"
+    let token=rows[1]
+    let next=rows[2]
+    let id=num(parse(token)?,"token_id")?
+    let peak=num(parse(end)?,"combined_peak_mw")?
+    for modified in [
+        current.raw.replace("\"token_id\":$id","\"token_id\":${id+1}"),
+        current.raw.replace("\"combined_peak_mw\":$peak","\"combined_peak_mw\":1"),
+        current.raw.replace(q(current.answer),q("other answer")),
+        current.raw.replace("$token\n",""),
+        current.raw.replace("$token\n","$token\n$token\n"),
+        current.raw.replace("$token\n$next\n","$next\n$token\n"),
+        current.raw.replace("$token\n","${previous.raw.lines()[1]}\n"),
+        current.raw.replace("$end\n",""),
+        "${current.raw}$end\n",previous.raw.clone()] {
+        check(modified!=current.raw,"unchanged test case")?
+        put(path,modified)?
+        must_reject(tmp,dir,a[2])?
+    }
+    put(path,current.raw)?
+    for key in snapshot_files.keys() {
+        if key=="events.jsonl" { continue }
+        let .Some(orig)=snapshot_files.get_view(key) else { fail bad(key) }
+        let p="$dir/$key"
+        std.sys.Fs.remove(p)?
+        must_reject(tmp,dir,a[2])?
+        if key=="events.c2pa" {
+            std.sys.Fs.write(p,bounded("${a[3]}/events.c2pa",65536)?)?
+            must_reject(tmp,dir,a[2])?
+        }
+        if key=="validation.crjson" { put(p,"{}")?; must_reject(tmp,dir,a[2])? }
+        std.sys.Fs.write(p,orig.clone())?
+    }
+    put("$dir/extra","bad")?
+    must_reject(tmp,dir,a[2])?
+    std.sys.Fs.remove("$dir/extra")?
+    let _=verify(tmp,dir,a[2],false)?
+    line("Rejected token, power, answer, order, completion, cross-session and sidecar changes. Verified the restored capture.")?
+}
+test "verified context honors byte limits and returns whole signed rows" {
+    let raw="a\nΔ\nend\n"
+    assert window(raw,"end",7)?=="Δ\nend\n"
+    assert window(raw,"end",6)?=="end\n"
+    assert window(raw,"missing",40)?==""
+    assert (try window(raw,"end",3)).is_err()
+}

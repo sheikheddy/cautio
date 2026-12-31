@@ -1,0 +1,142 @@
+namespace ops
+
+priv fn transcript(profile:str)->str needs { std.sys.Fs } fails { std.sys.IoError } {
+    need(profile=="scan" || profile=="compare" || profile=="legacy","unknown profile")?
+    let parts:Vec<str>=["segments records bytes fnv64"]
+    if profile!="legacy" {
+        parts.push("tail_bytes tail_hits")
+        parts.push("scan_hit scan_bytes")
+        if profile!="scan" { parts.push("indexed"); parts.push("indexed_hit context_bytes") }
+        parts.push("packet_bytes packet")
+    }
+    if profile=="scan" { parts.push("result") }
+    else {
+        for phase in ["marker marker_file","common","regex_marker regex_marker_file","regex_miss","updated",
+            "appended appended_file","replacement replacement_file","stale","integrity result"] { parts.push(phase.clone()) }
+    }
+    let suffix=if profile=="scan" { "-scan" } else if profile=="legacy" { "-v1.0" } else { "" }
+    let data=read("satellite/prediction$suffix.toml")?
+    need((try toml.parse(data)).is_ok(),"invalid prediction")?
+    let values=Map.new<str,str>()
+    let seen=false
+    for row in data.lines() {
+        if row==r#"[files."summary.txt"]"# { seen=true; continue }
+        if !seen || row=="" || row.starts_with("#") || row.contains(" = { min = ") { continue }
+        let pair=row.split(" = ")
+        need(pair.len()==2 && !values.contains(pair[0]),"duplicate field")?
+        let v=pair[1]
+        let value=if v.starts_with("\"") || v.starts_with("'") { v[1..v.len()-1].clone() } else { v.clone() }
+        values.insert(pair[0].clone(),move value)
+    }
+    let text=""
+    for group in parts {
+        let terms=Vec.new<str>()
+        for name in group.split(" ") {
+            let .Some(value)=values.remove(name) else { fail reject(name) }
+            terms.push("$name=$value")
+        }
+        text.push("${std.text.join(terms," ")}\n")
+    }
+    need(values.len()==0 && text.len()<=4096,"unexpected prediction fields")?
+    text
+}
+priv fn outputs(root:str)->(str,str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files=Map.new<str,Vec<u8>>()
+    if std.sys.Fs.stat(root)?.kind is .Dir {
+        let dir=if std.sys.Fs.exists("$root/toGround")? { "$root/toGround" } else { root.clone() }
+        let before=std.sys.Fs.stat(dir)?
+        need(before.kind is .Dir,"linked results")?
+        let ls=std.sys.Fs.list_lossless(dir)?
+        need(ls.invalid.is_empty() && ls.entries.len()==3,"unexpected results")?
+        for name in results() { files.insert(name.clone(),safe("$dir/$name",65536)?) }
+        need(before==std.sys.Fs.stat(dir)?,"changed results directory")?
+    } else { files=unpack(safe(root,25000000)?,false)? }
+    for item in results() {
+        let .Some(data)=files.get_view(item) else { fail reject(item) }
+        for b in data.view_of() { need(b==10 || (b>=32 && b<=126),"non-ASCII output")? }
+    }
+    need(content(files,"stderr.txt")?=="","nonempty stderr")?
+    (content(files,"run-info.txt")?,content(files,"summary.txt")?)
+}
+priv fn attr(s:str,prefix:str)->str fails { std.sys.IoError } {
+    need(s.starts_with(prefix) && s.len()>prefix.len(),"expected $prefix")?
+    s[prefix.len()..s.len()].clone()
+}
+priv fn seconds(s:str)->i64 fails { std.sys.IoError } {
+    need(s.len()==20 && s.ends_with("Z"),"expected UTC seconds")?
+    let t=try { std.time.parse_rfc3339(s)? } catch { _=>fail reject("bad time") }
+    t.ns/1000000000
+}
+priv fn result_data(files:Map<str,Vec<u8>>,info:str,summary:str)->str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let note=content(files,"README.txt")?
+    let launcher=launcher_type(files)?
+    need(!note.lines().is_empty(),"missing package profile")?
+    let profile=if note.lines().contains("Profile: scan") { "scan" } else if note.lines()[0].ends_with("| exp0000_v1.0") { "legacy" } else { "compare" }
+    check_run(files,RunOutput { info:info, summary:summary },launcher,transcript(profile)?)?
+}
+@derive(Copy)
+priv struct RunOutput { info:view str, summary:view str }
+priv fn check_run(files:Map<str,Vec<u8>>,output:RunOutput,launcher:str,expected:str)->str fails {std.sys.IoError} {
+    let info=output.info
+    let summary=output.summary
+    let rows=expected.lines()
+    need(summary.starts_with(expected) && summary.ends_with("\n") && info.ends_with("\n") && summary.lines().len()==rows.len()+1,"unexpected transcript")?
+    let metrics=summary.lines()[rows.len()].clone()
+    let fields=metrics.split(" ")
+    need(fields.len()==5,"unexpected metrics")?
+    let ms=integer(attr(fields[0],"elapsed_ms=")?)?
+    let user=integer(attr(fields[1],"user_us=")?)?
+    let sys=integer(attr(fields[2],"system_us=")?)?
+    let rss=integer(attr(fields[3],"max_rss_kib=")?)?
+    let wasm=integer(attr(fields[4],"wasm_bytes=")?)?
+    need(ms<=210000 && user<=180000000 && sys<=180000000 && user+sys<=180000000 && rss>0 && rss<=131072 && wasm>0 && wasm<=134217728,"resource bounds")?
+    let lines=info.lines()
+    need(lines.len()>=12 && lines[1].starts_with("uname=") && lines[1].len()>6 && lines[1].len()<=1030 && lines[2]=="user=exp uid=1024","invalid run identity")?
+    let start=seconds(attr(lines[0],"start_utc=")?)?
+    let first=3u64
+    let hashes=fingerprints(files,names())?.lines()
+    for i in 0..hashes.len() {
+        if i==5 && launcher.contains("sha256sum -c SHA256SUMS") {
+            for j in 0..5 {
+                need(first<lines.len() && lines[first]=="${names()[j]}: OK","bad legacy checksum")?
+                first+=1
+            }
+        }
+        need(first<lines.len() && lines[first]==hashes[i],"wrong run fingerprint")?
+        first+=1
+    }
+    let mirrored=launcher.contains("expected_arm=")
+    let last=lines.len()-1
+    need(lines.len()==first+3+rows.len()+(if mirrored {1u64} else {0u64}),"wrong phase count")?
+    if mirrored { need(lines[last-2]=="summary: $metrics","measurements disagree")? }
+    let begin=lines[first].split(" ")
+    need(begin.len()==3 && begin[0]=="search:" && begin[2]=="cap=210s","invalid search start")?
+    let started=seconds(attr(begin[1],"start_utc=")?)?
+    let finish=lines[last].split(" ")
+    need(finish.len()==3 && finish[2]=="status=0","bad status")?
+    let stop=seconds(attr(finish[0],"end_utc=")?)?
+    let wall=integer(attr(finish[1],"seconds=")?)?
+    let sec=((ms+999)/1000).to_i64()
+    need(lines[last-1]=="search: exit=0 ${finish[0]} seconds=$sec","bad search result time")?
+    let grace=if launcher.contains(r#"started=$(date +%s)"#) {30i64} else {1i64}
+    need(start<=started && started<=stop && started-start<=30 && wall<=240 && stop-start<=wall.to_i64() &&
+         wall.to_i64()<stop-start+grace && stop-started<=sec+1 && sec<=stop-started+1,"inconsistent wall time")?
+    let prev=0u64
+    let timings=""
+    for i in 0..rows.len() {
+        let now=integer(attr(lines[first+1+i],"row=${i+1} elapsed_us=")?)?
+        need(prev<=now && now<=ms*1000,"invalid phase time")?
+        timings.push("${rows[i].split("=")[0]} ${now-prev} us\n")
+        prev=now
+    }
+    "$timings${ms} ms, $rss KiB"
+}
+priv fn ground(path:str,key:str,dirs:Vec<str>) needs { std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    need(digest_text(key) && dirs.len()>0,"expected upload pin and results")?
+    let files=package_data(package_id(path)?,safe(path,25000000)?,key)?
+    for dir in dirs {
+        let (info,summary)=outputs(dir)?
+        let msg=result_data(files,info,summary)?
+        emit("$msg\nMATCH $dir")?
+    }
+}

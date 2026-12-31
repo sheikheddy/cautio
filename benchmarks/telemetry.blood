@@ -1,0 +1,97 @@
+namespace bench
+
+priv fn segment(i: u64) -> str {
+    if i<10 { "seg-000$i.txt" } else if i<100 { "seg-00$i.txt" } else { "seg-0$i.txt" }
+}
+priv fn trace_part(i: u64) -> str {
+    let out = ""
+    for j in 0..128 {
+        let n = i*128+j
+        let event = if i==73 && j==65 { "checkpointXray" } else { "powerMeasure" }
+        out.push("{\"seq\":$n,\"t_ms\":${n*10},\"gpu\":${n%8},\"event\":\"$event\",\"watts\":${155+n%97}}\n")
+    }
+    out
+}
+priv fn exercise(exe: str, home: str, args: Vec<str>, runs: u64, expected: u64)
+    needs { std.sys.Process,std.sys.Clock,std.sys.Stdio } fails { std.sys.IoError } {
+    let cmd = std.sys.command(exe)
+    cmd.env = .Some(["HOME=$home","CAUTIO_CACHE_DIR=$home/cache","CAUTIO_LOG_QUERIES=0","PATH=/usr/bin:/bin"])
+    cmd.args = args.clone()
+    cmd.args.push("$home/trace")
+    let ms = Vec.new<u64>()
+    for _i in 0..runs {
+        let tic = std.sys.Clock.now()
+        let result = run(cmd)?
+        ms.push((std.sys.Clock.now()-tic)/1000)
+        if args[0]=="search" {
+            let names = Vec.new<str>()
+            for r in result.lines() {
+                let parts = r.split("\t")
+                check(parts.len()==4,"bad search result")?
+                names.push(parts[3].clone())
+            }
+            names.sort()
+            check(names.len()==expected,"wrong hit count for ${std.text.join(args," ")}")?
+            for j in 0..names.len() { check(names[j]==segment(if expected==1 {73u64} else {j}),"wrong file")? }
+        }
+    }
+    ms.sort()
+    line("${std.text.join(args," ")} (n=$runs) median ${ms[runs/2]} us, range ${ms[0]}..${ms[runs-1]} us")?
+}
+priv fn index_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = 0u64
+    for item in std.sys.Fs.list(dir)? {
+        let path = "$dir/${item.name}"
+        if item.kind is .Dir { n+=index_bytes(path)? }
+        else if item.name=="text.sqlite3" { n+=std.sys.Fs.stat(path)?.len }
+    }
+    n
+}
+priv extern service Resource {
+    fn usage(who: i32, @ptr mut info: [i64]) -> i32 = "getrusage";
+}
+pub fn telemetry(path: str, home: str) needs { std.sys.Fs,std.sys.Stdio,std.sys.Process,std.sys.Clock,Resource } fails { std.sys.IoError } {
+    let exe = std.sys.Fs.resolve(path)?
+    std.sys.Fs.create_dir_mode("$home/trace",448)?
+    let bytes = 0u64
+    for i in 0..128 {
+        let part = trace_part(i)
+        bytes += part.len()
+        put("$home/trace/${segment(i)}",part)?
+    }
+    line("Executable ${std.sys.Fs.stat(exe)?.len} bytes, source $bytes bytes")?
+    exercise(exe,home,["index"],1,0)?
+    line("Index ${index_bytes("$home/cache")?} bytes")?
+    exercise(exe,home,["search","checkpointXray"],11,1)?
+    exercise(exe,home,["search","powerMeasure"],5,128)?
+    exercise(exe,home,["search","-r","[0-9]{10}"],5,0)?
+    let target = "$home/trace/${segment(73)}"
+    let before = std.sys.Fs.stat(target)?
+    let stamp = before.modified
+    let changed = file(target)?.replace("checkpointXray","checkpointTest")
+    check(changed.len()==before.len && changed.contains("checkpointTest"),"expected equal-size replacement")?
+    let fd = std.sys.Fs.open(target,.WriteOnlyNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,changed)?
+    std.sys.Fs.set_times(target,.Omit,.At {value:stamp})?
+    check(std.sys.Fs.stat(target)?.modified==stamp,"mtime mismatch")?
+    exercise(exe,home,["search","checkpointXray"],1,0)?
+    exercise(exe,home,["search","checkpointTest"],1,1)?
+    line("Equal-size refresh verified")?
+    std.sys.Fs.write_all(fd,"{\"seq\":17000,\"event\":\"newMarker\"}\n")?
+    for k in ["newMarker","checkpointTest","checkpointXray"] { exercise(exe,home,["search",k.clone()],1,if k=="checkpointXray" {0} else {1})? }
+    let info: [i64;32] = [0;32]
+    check(Resource.usage(-1,mut info)==0,"no RSS data")?
+    let rss = if std.os.target() is .MacOs { info[4]/1024 } else { info[4] }
+    line("Peak child RSS $rss KiB")?
+}
+test "fixed telemetry corpus and unique marker" {
+    let n = 0u64
+    for i in 0..128 {
+        let part = trace_part(i)
+        n+=part.len()
+        assert part.lines().len()==128
+        assert part.contains("checkpointXray")==(i==73)
+    }
+    assert n==1141045
+}

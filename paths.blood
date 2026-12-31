@@ -1,0 +1,176 @@
+namespace cautio
+
+// A database or capture never gets to choose a directory outside its root.
+priv fn safe_relative(path: str) -> bool {
+    if path == "" || path.contains("\0") || path.contains("\\") { return false }
+    for part in path.split("/") {
+        if part == "" || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn snapshot_stamp(stamp: str) -> bool {
+    if stamp == "" || stamp.len() > 64 || stamp.starts_with(".") || stamp.ends_with(".") { return false }
+    let dot = false
+    for i in 0..stamp.len() {
+        let c = stamp.byte(i)
+        if c == '.' && !dot { dot = true }
+        else if !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+priv fn regular_path(base: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !safe_relative(rel) { return "" }
+    let path = std.path.join(base, rel)
+    if !std.sys.Fs.exists(path)? { return "" }
+    if std.sys.Fs.resolve(path)? != path || !(std.sys.Fs.stat(path)?.kind is .File) { return "" }
+    path
+}
+
+priv fn database_exists(root: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists("$root/$rel")? { return false }
+    if !(std.sys.Fs.stat(root)?.kind is .Dir) || regular_path(std.sys.Fs.resolve(root)?, rel)? == "" {
+        fail check_error("expected an unlinked database path for $rel")
+    }
+    true
+}
+
+
+@derive(Copy)
+priv enum AccessPolicy { Private, Trusted }
+
+priv fn check_mac_access(path: str, st: std.sys.Stat, policy: AccessPolicy) needs { std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs {
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if !darwin_access(fd.borrow().raw_fd(),policy) || std.sys.Fs.stat_fd(fd)? != st {
+            if policy is .Trusted {
+                fail check_error("macOS requires a user- or root-owned file without ACL write grants at ${clean_field(path)}")
+            }
+            fail check_error("macOS requires a user-owned path without ACL grants at ${clean_field(path)}")
+        }
+    }
+}
+
+priv fn trusted_file(path: str) -> std.sys.Stat needs { std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .File) || (st.mode & 18u16) != 0 {
+        fail check_error("expected a file protected against shared writes at ${clean_field(path)}")
+    }
+    check_mac_access(path, st, .Trusted)?
+    st
+}
+
+priv fn private_dir(dir: str) needs { std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(dir)?
+    if !(st.kind is .Dir) || (st.mode & 63u16) != 0 { fail check_error("expected a private directory (0700) at $dir") }
+    check_mac_access(dir, st, .Private)?
+}
+
+priv fn private_file(path: str) needs { std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .File) || st.nlink != 1 || (st.mode & 63u16) != 0 {
+        fail check_error("expected a private, single-link file at $path")
+    }
+    check_mac_access(path, st, .Private)?
+}
+
+priv fn published_index(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.sys.Fs.stat(path)?.kind is .File) { fail check_error("expected a regular search index") }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        if std.sys.Fs.exists("$path$suffix")? { fail check_error("expected a standalone published index") }
+    }
+}
+
+// Each openat sees just one name. A parent swapped to a symlink after the
+// inventory was collected cannot redirect a document read out of the tree.
+priv fn open_directory(path: str) -> std.os.DirFd needs { std.os.Libc } fails { std.sys.IoError } {
+    if !path.starts_with("/") { fail check_error("expected an absolute source path") }
+    try {
+        let dir = std.os.DirFd.open_dir_nofollow("/")?
+        errdefer std.os.DirFd.close_quiet(move dir)
+        if path != "/" {
+            let parts = path.split("/")
+            for i in 1..parts.len() {
+                if parts[i] == "" || parts[i] == "." || parts[i] == ".." { fail check_error("invalid source path") }
+                let next = dir.open_dir_at_nofollow(parts[i])?
+                std.os.DirFd.close_quiet(std.mem.replace(mut dir, move next))
+            }
+        }
+        move dir
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, clean_field(path)),
+        e => fail e,
+    }
+}
+
+priv fn open_source(path: str) -> std.os.Fd needs { std.os.Libc } fails { std.sys.IoError } {
+    let .Ok(name) = (try std.path.file_name(path)) else { fail check_error("invalid source path") }
+    if name == "" || name == "." || name == ".." { fail check_error("invalid source name") }
+    let dir = open_directory((try std.path.parent(path)).ok() ?? "")?
+    defer std.os.DirFd.close_quiet(move dir)
+    let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow()
+    try { dir.open_at_bytes(name, flags, 0u32)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, clean_field(path)),
+    }
+}
+
+// Charge every directory entry, including ignored files, before allocating its
+// name. Bound the retained relative paths as well as the number of entries.
+// Each walk shares a single mutable balance across every directory.
+@derive(Copy)
+priv struct WalkBudget { remaining: u64, bytes: u64 = 134217728 }
+
+priv fn walk_entries(path: str, prefix_len: u64, mut budget: WalkBudget) -> Vec<std.sys.DirEntry>
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let entries = Vec.new<std.sys.DirEntry>()
+    let dir = open_directory(path)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let cur = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let next = try { cur.next(dir, mut buf, 32768)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, clean_field(path)),
+        }
+        let .Some(e) = next else { break }
+        let cost = prefix_len + 1 + e.name_len
+        if budget.remaining == 0 || entries.len() >= 100000 || cost > budget.bytes {
+            fail check_error("directory scan limit exceeded")
+        }
+        budget.remaining -= 1
+        budget.bytes -= cost
+        let .Ok(name) = (try std.text.from_utf8_slice(buf.view_of()[e.name_off..(e.name_off + e.name_len)]))
+            else { fail check_error("non-UTF-8 file name in scan") }
+        let kind: std.sys.FileKind = match e.dtype {
+            4 => .Dir, 8 => .File, 10 => .Symlink,
+            0 => std.sys.Fs.stat(std.path.join(path, name))?.kind,
+            _ => .Other,
+        }
+        entries.push(std.sys.DirEntry { name, kind })
+    }
+    entries.sort_by(|a: std.sys.DirEntry, b: std.sys.DirEntry| -> std.Ordering { a.name.cmp(b.name) })
+    entries
+}
+
+test "directory budget counts ignored entries and cumulative paths" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("cautio-walk")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.sys.Fs.resolve(std.r#test.TempDir.path(tmp))?
+        std.sys.write_text("$root/.ignored", "")?
+        std.sys.write_text("$root/note", "")?
+        let budget = WalkBudget { remaining: 2, bytes: 18 }
+        assert walk_entries(root, 2, mut budget)?.len() == 2
+        assert budget.remaining == 0 && budget.bytes == 0
+        assert (try walk_entries(root, 0, mut budget)).is_err()
+        // Two independent directory reads must charge the same caller's balance.
+        let shared = WalkBudget { remaining: 3, bytes: 64 }
+        assert walk_entries(root, 0, mut shared)?.len() == 2
+        assert shared.remaining == 1 && shared.bytes == 50
+        assert (try walk_entries(root, 0, mut shared)).is_err()
+        assert shared.remaining == 0
+        let short = WalkBudget { remaining: 2, bytes: 17 }
+        assert (try walk_entries(root, 2, mut short)).is_err()
+    }
+}

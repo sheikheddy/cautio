@@ -1,0 +1,9 @@
+namespace bench.guest
+pub fn main() needs { std.sys.Process,std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Random,std.sys.Clock } fails { std.sys.IoError } {
+    provide { bench.Device } {
+        try { bench.produce()? } catch { std.json.Bad {..} => fail std.sys.io(.Invalid,"invalid producer JSON"), std.sys.IoError {kind,path} => {
+            std.sys.Stdio.eprintln(path)
+            fail std.sys.io(kind,path)
+        } }
+    }
+}

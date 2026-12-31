@@ -1,0 +1,5 @@
+signer.PEM parser refuses unrelated trailing bytes
+signer.chain framing accepts CRLF and rejects incomplete or mixed input
+signer.signer accepts only bounded ES384 requests
+signer.signer refuses empty or multiply linked chain files
+signer.temporary nonpersistent keys sign P384 and reject P256

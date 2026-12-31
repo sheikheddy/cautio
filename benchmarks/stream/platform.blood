@@ -1,0 +1,120 @@
+namespace bench
+
+// All references are enrolled independently on the Mac. The target never
+// supplies trust anchors, expected values or an appraisal program.
+priv struct Approval {
+    pin: str = "", gpu_key: str = "", gpu_state: str = "", measurement: str = "",
+    tcb: str = "", chip: str = "", expires: u64 = 0,
+}
+priv fn production(s: std.json.Cursor) fails { std.json.Bad,std.sys.IoError } {
+    let caps = num(s,"cpu")?
+    check(num(s,"devices")?==1 && (caps==3 || caps==4) && num(s,"gpu")?==1 &&
+          num(s,"environment")?==2 && num(s,"cc")?==1 && num(s,"devtools")?==0 &&
+          num(s,"ready")?==1, "requires one ready production H200 in a confidential SNP guest")?
+}
+priv fn ecc_pair(tmp: str, msg: Vec<u8>, r: [u8], s: [u8], key: str)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    check(r.len()==48 && s.len()==48, "bad P-384 signature size")?
+    let ints = std.bytes.Bytes.new()
+    der_int(mut ints,r)
+    der_int(mut ints,s)
+    let der = std.bytes.Bytes.new()
+    der.push_byte(48)
+    der.push_byte(ints.len().to_u8())
+    der.push_bytes(ints)
+    std.sys.Fs.write("$tmp/sig",std.bytes.Bytes.into_vec(move der))?
+    std.sys.Fs.write("$tmp/msg",msg)?
+    let _ = tool(tmp,"openssl",["dgst","-sha384","-verify",key.clone(),"-signature","sig","msg"])?
+}
+priv fn tcb_signature(tmp: str, bytes: Vec<u8>) needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    check(bytes.len()==1184 && le(bytes,52)==1, "expected P-384 SNP report")?
+    let r:[u8;48]=[0;48]
+    let s:[u8;48]=[0;48]
+    for i in 0..48 { r[i]=bytes[719-i]; s[i]=bytes[791-i] }
+    for i in 720..1184 {
+        if i<744 || i>=792 { check(bytes[i]==0,"noncanonical SNP signature padding")? }
+    }
+    ecc_pair(tmp,bytes.slice(0,672),r,s,"vcek.pub")?
+}
+priv fn snp_claims(r: [u8], p: Approval, data: str) -> str fails { std.sys.IoError } {
+    check(r.len()==1184 && le(r,0)>=3 && le(r,0)<=5 && le(r,48)==0 && le(r,52)==1 &&
+          le(r,72)<=1 && le(r,76)==0, "unsupported SNP version, privilege level or signing key")?
+    let flags = le(r,8)
+    check((flags & 0xe0000)==0x20000 && flags<0x4000000 && le(r,12)==0, "SNP debug, migration or invalid guest policy")?
+    check(std.enc.hex_str(r[80..144])==data, "SNP report is for another challenge or GPU")?
+    check(std.enc.hex_str(r[144..192])==p.measurement, "unexpected measured logger image")?
+    check(r[392]==26 && r[393]==2 && std.enc.hex_str(r[416..480])==p.chip,"wrong Turin CPU")?
+    for offset in [56u64,384,480,496] {
+        check(std.enc.hex_str(r[offset..offset+8])==p.tcb, "unexpected SNP TCB")?
+    }
+    sha(r[320..352])
+}
+// Hash the signed SPDM measurements and opaque attributes, excluding only
+// the request, responder nonce and signature. Enrollment requires a prior
+// trusted appraisal of this same H200 in production mode.
+priv fn measured_gpu(r: [u8]) -> str fails { std.sys.IoError } {
+    check(r.len()>=175 && r.len()<=8192, "bad SPDM report size")?
+    let end = 45+(le(r,42)&16777215)
+    check(end>45 && end+34<=r.len()-96 && end+34+(le(r,end+32)&65535)==r.len()-96,"bad SPDM measurement size")?
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(r[36..end])
+    b.push_bytes(r[end+32..r.len()-96])
+    sha(b)
+}
+
+priv const TURIN_ARK: str = "1f084161a44bb6d93778a904877d4819cafa5d05ef4193b2ded9dd9c73dd3f6a"
+priv fn endorse(tmp: str, d: std.json.Cursor, root: str)
+    needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad } {
+    for role in ["ark","ask","vcek"] {
+        let der = b64(get(d,role)?)?
+        check(der.len()>0 && der.len()<=8192 && (role!="ark" || sha(der)==root), "wrong AMD trust anchor or certificate")?
+        std.sys.Fs.write("$tmp/$role.der",der)?
+        let _ = tool(tmp,"openssl",["x509","-inform","DER","-in","$role.der","-out","$role.pem"])?
+    }
+    let _ = tool(tmp,"openssl",["verify","-trusted","ark.pem","-untrusted","ask.pem","vcek.pem"])?
+    let info = tool(tmp,"openssl",["x509","-in","vcek.pem","-text","-noout","-nameopt","RFC2253"])?
+    check(info.contains("Subject: CN=SEV-VCEK,") && info.contains("ASN1 OID: secp384r1") &&
+          info.contains("1.3.6.1.4.1.3704.1.4:"), "requires a chip-specific AMD VCEK")?
+    let key = tool(tmp,"openssl",["x509","-in","vcek.pem","-pubkey","-noout"])?
+    put("$tmp/vcek.pub",key)?
+}
+priv fn reference(d: std.json.Cursor, field: str, size: u64) -> str fails { std.sys.IoError,std.json.Bad } {
+    let value = get(d,field)?
+    check(hex(value,size) && value.replace("0","")!="","bad platform reference $field")?
+    value
+}
+priv fn current_policy(p: Approval) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.time.wall_ns().to_u64()/1000000000
+    check(p.expires>now && p.expires-now<=86400, "require an independently approved platform policy expiring within 24 hours")?
+}
+priv fn approve(tmp: str, args: Vec<str>, software: str)
+    -> Approval needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.json.Bad,std.sys.IoError } {
+    if args.is_empty() { return Approval {} }
+    check(args.len()==2, "expected platform file and independent pin")?
+    let raw = bounded(args[0],49152)?
+    check(sha(raw)==args[1], "wrong platform pin")?
+    let body = canon(text(raw)?)?
+    let d = parse(body)?
+    check(get(d,"purpose")?=="cautio.snp-h200.v1" && get(d,"software_pin")?==software &&
+          get(d,"image")?=="measured-logger-only" && get(d,"gpu")?==GPU,"wrong deployment policy")?
+    let p = Approval { pin:args[1].clone(), gpu_key:reference(d,"gpu_key",64)?, gpu_state:reference(d,"gpu_state",64)?,
+        measurement:reference(d,"measurement",96)?, tcb:reference(d,"tcb",16)?, chip:reference(d,"chip",128)?, expires:num(d,"expires")? }
+    current_policy(p)?
+    endorse(tmp,d,TURIN_ARK)?
+    p
+}
+priv fn hardware(tmp: str, p: Approval, d: std.json.Cursor, gpu_key: str, mut instance: str)
+    needs { std.sys.Process,std.sys.Fs,std.sys.Clock } fails { std.json.Bad,std.sys.IoError } {
+    current_policy(p)?
+    let dev = d.field("device")?
+    check(gpu_key!="" && gpu_key==p.gpu_key, "missing or unexpected H200 signer")?
+    production(dev.field("state")?)?
+    check(measured_gpu(b64(get(dev,"report")?)?)?==p.gpu_state, "unapproved H200 measurements or attributes")?
+    let cpu = d.field("cpu")?
+    check(get(cpu,"provider")?=="sev_guest", "expected Linux sev_guest report")?
+    let quote = b64(get(cpu,"blob")?)?
+    tcb_signature(tmp,quote)?
+    let id = snp_claims(quote,p,get(d,"report_data")?)?
+    check(instance=="" || instance==id, "guest changed during inference")?
+    instance=move id
+}

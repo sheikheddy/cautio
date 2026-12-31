@@ -1,0 +1,79 @@
+namespace ops
+priv fn file_digest(path:str)->str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st=std.sys.Fs.stat_fd(fd)?
+    need(st.kind is .File && st.nlink==1,"unexpected tool link")?
+    let hash=std.crypto.Sha256.new()
+    let offset=0u64
+    while offset<st.len {
+        let n=std.num.min(BLOCK,st.len-offset)
+        hash.update(std.sys.Fs.read_exact_at(fd,offset,n)?)
+        offset+=n
+    }
+    need(st==std.sys.Fs.stat_fd(fd)? && st==std.sys.Fs.stat(path)?,"changed tool")?
+    std.enc.hex_32(hash.finish())
+}
+priv fn verify_tools(root:str,key:str)->u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    need(std.sys.Fs.stat(root)?.kind is .Dir,"invalid tool directory")?
+    let list=safe("$root/SHA256SUMS",4194304)?
+    need(sha(list)==key,"wrong tool inventory")?
+    let todo=Map.new<str,str>()
+    let dirs=Set.new<str>()
+    for row in utf(list)?.lines() {
+        let fields=row.split("  ")
+        need(fields.len()==2 && digest_text(fields[0]) && !todo.contains(fields[1]) && fields[1]!="SHA256SUMS","invalid inventory item")?
+        let pieces=fields[1].split("/")
+        let base=""
+        for i in 0..pieces.len() {
+            need(pieces[i]!="" && pieces[i]!="." && pieces[i]!="..","unsafe inventory path")?
+            if i+1<pieces.len() {base.push("${pieces[i]}/"); let _=dirs.insert(base.clone())}
+        }
+        todo.insert(fields[1].clone(),fields[0].clone())
+    }
+    let count=todo.len()
+    let pending:Vec<str>=[""]
+    while !pending.is_empty() {
+        let dir=pending.pop()??""
+        let base="$root/$dir"
+        let st=std.sys.Fs.stat(base)?
+        let data=std.sys.Fs.list_lossless(base)?
+        need(st.kind is .Dir && data.invalid.is_empty(),"invalid tool directory")?
+        for f in data.entries {
+            let name="$dir${f.name}"
+            if name=="SHA256SUMS" {continue}
+            if f.kind is .Dir && dirs.contains("$name/") {pending.push("$name/");continue}
+            let .Some(expected)=todo.remove(name) else {fail reject("unlisted tool $name")}
+            need(f.kind is .File && file_digest("$root/$name")?==expected,"tool changed $name")?
+        }
+        need(st==std.sys.Fs.stat(base)?,"tool directory changed")?
+    }
+    need(count>0 && todo.is_empty() && safe("$root/SHA256SUMS",4194304)?==list,"missing tools")?
+    count
+}
+test "offline inventory rejects substitutions, links, missing files and unlisted entries" {
+    provide {std.sys.Host} {
+        let t=std.r#test.TempDir.with_prefix("inventory")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let d=std.r#test.TempDir.path(t)
+        let row="${sha("sample")}  example\n"
+        put("$d/SHA256SUMS",row)?
+        let key=sha(row)
+        assert (try verify_tools(d,key)).is_err()
+        put("$d/example","sample")?
+        assert verify_tools(d,key)?==1
+        assert (try verify_tools(d,sha("bad"))).is_err()
+        put("$d/extra","")?
+        assert (try verify_tools(d,key)).is_err()
+        remove("$d/extra")?
+        put("$d/example","changed")?
+        assert (try verify_tools(d,key)).is_err()
+        remove("$d/example")?
+        link("$d/SHA256SUMS","$d/example")?
+        assert (try verify_tools(d,key)).is_err()
+        for raw in ["$row$row",row.replace("example","../example"),row.replace("example","/example")] {
+            put("$d/SHA256SUMS",raw)?
+            assert (try verify_tools(d,sha(raw))).is_err()
+        }
+    }
+}

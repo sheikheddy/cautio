@@ -1,0 +1,26 @@
+# Single reverse scan on the simulated PRETTY trace.
+[run]
+status = 0
+seconds = { min = 0, max = 240 }
+
+[steps.search]
+exit = 0
+seconds = { min = 0, max = 210 }
+
+[files."summary.txt"]
+segments = 128
+records = 16384
+bytes = 1135351
+fnv64 = "62ac9d5a59d6b538"
+tail_bytes = 500
+tail_hits = 0
+scan_hit = 641848
+scan_bytes = 497
+packet_bytes = 498
+packet = '[{"seq":9338,"t_s":280140,"sepp_C":64,"gnss_sats":9,"event":"sample"},{"seq":9339,"t_s":280170,"sepp_C":65,"gnss_sats":10,"event":"sample"},{"seq":9340,"t_s":280200,"sepp_C":66,"gnss_sats":6,"event":"sample"},{"seq":9341,"t_s":280230,"sepp_C":67,"gnss_sats":7,"event":"sample"},{"seq":9342,"t_s":280260,"sepp_C":68,"gnss_sats":8,"event":"sample"},{"seq":9343,"t_s":280290,"sepp_C":69,"gnss_sats":9,"event":"sample"},{"seq":9344,"t_s":280320,"sepp_C":70,"gnss_sats":10,"event":"seppThermalWarning"}]'
+result = "pass"
+elapsed_ms = { min = 0, max = 210000 }
+user_us = { min = 0, max = 180000000 }
+system_us = { min = 0, max = 180000000 }
+max_rss_kib = { min = 1, max = 131072 }
+wasm_bytes = { min = 1, max = 134217728 }

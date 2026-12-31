@@ -1,0 +1,170 @@
+namespace ops
+priv const UPSTREAM:str="b205ef97841cade524ab34e09fe36aea3e78051a25df26b2e3c4b566ef7f6d0f"
+priv const NATIVE:str="e6d72b082f1476a57e11b48fda9317986dbaa9de00cd8f33b33f529fc87692f9"
+priv const SSL:str="libssl.4.dylib"
+priv const CRYPTO:str="libcrypto.4.dylib"
+priv const PATCH_LIST:str="b2b49ba0bd71c9ccb117279cc0b2fa78b7c5aa90b8b90859abdcafb820dcbbc5"
+priv fn programs()->Vec<str> { ["bin/openssl","bin/c2patool","lib/$SSL","lib/$CRYPTO"] }
+priv fn mac() needs { std.sys.Process } fails { std.sys.IoError } {
+    need(isolated(".","/usr/bin/uname",["-sm"],[])?.trim()=="Darwin arm64","requires arm64 macOS")?
+}
+priv fn runtime_manifest(dir:str)->Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path="$dir/receipt/SHA256SUMS"
+    need(abs(path)?==path,"linked runtime manifest")?
+    let data=utf(safe(path,1048576)?)?
+    need(data.ends_with("\n") && !data.contains("\r"),"invalid runtime manifest")?
+    let rows=data.lines()
+    let seen=Set.new<str>()
+    for row in rows {
+        let cols=row.split("  ")
+        need(cols.len()==2 && digest_text(cols[0]),"invalid runtime digest")?
+        for part in cols[1].split("/") {
+            need(part!="" && part!="." && part!="..","invalid runtime path")?
+        }
+        need(seen.insert(cols[1].clone()),"duplicate runtime path")?
+    }
+    rows
+}
+priv fn verify_runtime(root:str) needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    mac()?
+    let dir=abs(root)?
+    let manifest=runtime_manifest(dir)?
+    let required=programs()
+    for s in ["ssl/openssl.cnf","receipt/Cargo.lock","receipt/Cargo.toml","receipt/cargo-tree.txt",
+             "receipt/configuration.h","receipt/openssl-4.1.1.sha256"] { required.push(s.clone()) }
+    for name in required {
+        let path="$dir/$name"
+        need(abs(path)?==path,"linked runtime input")?
+        let data=safe(path,536870912)?
+        need(manifest.contains("${sha(data)}  $name"),"unverified $name")?
+    }
+    pin("$dir/receipt/Cargo.lock",NATIVE)?
+    pin("$dir/receipt/Cargo.toml","41f0b54f2e6ec5710a57ca63aa2069175951d2c89df7e7ba28ef317b9c2143bc")?
+    pin("$dir/receipt/openssl-4.1.1.sha256",PATCH_LIST)?
+    pin("patches/openssl-4.1.1.sha256",PATCH_LIST)?
+    for f in ["Cargo.lock","cargo-tree.txt"] {
+        for l in read("$dir/receipt/$f")?.lines() { need(l!="name = \"rsa\"" && !l.starts_with("rsa v"),"unexpected dependency")? }
+    }
+    for f in programs() {
+        tool(dir,"/usr/bin/codesign",["--verify","--strict",f.clone()])?
+        let links=isolated(dir,"/usr/bin/otool",["-L",f.clone()],[])?
+        if f.starts_with("bin/") {
+            for lib in [SSL,CRYPTO] { need(links.contains("@executable_path/../lib/$lib "),"incorrect library reference")? }
+            for row in links.lines() {
+                if row.contains("/libcrypto.") || row.contains("/libssl.") {
+                    need(row.trim().starts_with("@executable_path/../lib/"),"foreign dynamic library")?
+                }
+            }
+        } else if f=="lib/$SSL" { need(links.contains("@loader_path/$CRYPTO "),"foreign libcrypto")? }
+    }
+    let cfg=read("$dir/receipt/configuration.h")?.replace(" ","")
+    need(cfg.lines().contains("#defineOPENSSL_NO_RFC3779"),"unsupported OpenSSL configuration")?
+    let syms=isolated(dir,"/usr/bin/nm",["-gjU","lib/$CRYPTO"],[])?
+    need(syms.lines().contains("_X509_verify_cert") && !syms.contains("_X509v3_addr_") && !syms.contains("_X509v3_asid_"),"unexpected crypto exports")?
+    need(isolated(dir,"$dir/bin/openssl",["list","-disabled"],["OPENSSL_CONF=$dir/ssl/openssl.cnf"])?.contains("RFC3779"),"RFC3779 enabled")?
+    need(isolated(dir,"$dir/bin/c2patool",["--version"],[])?.trim()=="c2patool 0.29.1","unexpected c2patool")?
+}
+priv fn sums(dir:str,other:Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names=Vec.new<str>()
+    for sub in ["bin","lib","ssl","receipt"] {
+        for item in std.sys.Fs.list("$dir/$sub")? {
+            if item.name!="SHA256SUMS" { names.push("$sub/${item.name}") }
+        }
+    }
+    for f in other { names.push(f.clone()) }
+    let dest=if other.is_empty() { "receipt/SHA256SUMS" } else { "SHA256SUMS" }
+    let rows=""
+    for name in names { rows.push("${sha(std.sys.Fs.read("$dir/$name")?)}  $name\n") }
+    put("$dir/$dest",rows)?
+}
+priv fn trusted_sources(d:str,src:str,tarball:str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    copy("$src/openssl.tar.gz","$d/openssl.tar.gz")?
+    copy(tarball,"$d/c2patool.tar.gz")?
+    copy("patches/c2patool-macos.patch","$d/c2patool-macos.patch")?
+    copy("patches/openssl-4.1.1.sha256","$d/openssl-4.1.1.sha256")?
+    pin("$d/openssl-4.1.1.sha256",PATCH_LIST)?
+    pin("$d/openssl.tar.gz","cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62")?
+    pin("$d/c2patool.tar.gz","8e84ba35f3c51bc76afcdaab136b5c5bddea08fc950cd1d0eb7af8e05e0dfc41")?
+    pin("$d/c2patool-macos.patch","ccb372f881bf24c9549d72114631681871f78b82b8c5cb3878dc9086ea77cfc8")?
+    for row in read("$d/openssl-4.1.1.sha256")?.lines() {
+        let cols=row.split("  ")
+        need(cols.len()==2 && !cols[1].contains("/"),"invalid pin")?
+        copy("$src/${cols[1]}","$d/${cols[1]}")?
+        pin("$d/${cols[1]}",cols[0])?
+    }
+}
+@derive(Copy)
+priv struct RuntimeInputs { src:view str, tarball:view str }
+priv fn build_runtime(d:str,out:str,inputs:RuntimeInputs) needs { std.sys.Process,std.sys.Fs,std.sys.Env } fails { std.sys.IoError } {
+    let src=inputs.src
+    let tarball=inputs.tarball
+    mac()?
+    let prefix="/__cautio_local_review__/openssl-4.1.1"
+    need(out.starts_with("/") && !std.sys.Fs.exists(out)? && !std.sys.Fs.exists("/__cautio_local_review__")?,"expected new absolute runtime directory")?
+    trusted_sources(d,src,tarball)?
+    let home=env("HOME")
+    let cargo=env("CARGO_HOME")
+    let root=if cargo=="" { "$home/.cargo" } else { cargo.clone() }
+    let vars:Vec<str>=["HOME=$home","RUSTC=$root/bin/rustc","CARGO_HOME=$root"]
+    let sdk="$d/c2patool-0.29.1"
+    let target="aarch64-apple-darwin"
+    tool(d,"/usr/bin/tar",["-xf","c2patool.tar.gz"])?
+    pin("$sdk/Cargo.lock",UPSTREAM)?
+    tool(sdk,"/usr/bin/git",["apply","../c2patool-macos.patch"])?
+    let tree=isolated(sdk,"$root/bin/cargo",["tree","--offline","--target",target.clone(),"-e","normal,build","--prefix","none"],vars)?
+    pin("$sdk/Cargo.lock",NATIVE)?
+    tool(d,"/usr/bin/tar",["-xf","openssl.tar.gz"])?
+    let ssl="$d/openssl-4.1.1"
+    for row in read("$d/openssl-4.1.1.sha256")?.lines() {
+        let name=row.split("  ")[1].clone()
+        let incl=if name=="CVE-2026-95690.diff" { "--include=ssl/*" } else { "--include=*" }
+        tool(ssl,"/usr/bin/git",["apply",incl.clone(),"../$name"])?
+        tool(ssl,"/usr/bin/git",["apply","--reverse","--check",incl.clone(),"../$name"])?
+    }
+    let build:Vec<str>=["HOME=$home","SOURCE_DATE_EPOCH=${std.sys.Fs.stat("$ssl/VERSION.dat")?.modified.ns/1000000000}"]
+    let _=isolated(ssl,"$ssl/Configure",["darwin64-arm64-cc","shared","no-rfc3779","--prefix=$prefix","--openssldir=$prefix/ssl","--libdir=lib"],build)?
+    let make=command(ssl,"/usr/bin/make",["-j8","build_sw"])
+    make.env=.Some(["PATH=$SYS",build[0].clone(),build[1].clone()])
+    log_exec(make)?
+    let rust=command(sdk,"$root/bin/cargo",["build","--frozen","--release","--target",target.clone(),"--bin","c2patool","--jobs","6"])
+    for e in ["PATH=$SYS","OPENSSL_LIB_DIR=$ssl","OPENSSL_INCLUDE_DIR=$ssl/include","OPENSSL_STATIC=0","OPENSSL_NO_VENDOR=1",
+              "CARGO_PROFILE_RELEASE_STRIP=symbols","CARGO_PROFILE_RELEASE_OPT_LEVEL=2",build[1].clone()] { vars.push(e.clone()) }
+    rust.env=.Some(vars.clone())
+    log_exec(rust)?
+    let dest="$d/deps"
+    mkdir(dest)?
+    for sub in ["bin","lib","ssl","receipt"] { mkdir("$dest/$sub")? }
+    copy("$ssl/LICENSE.txt","$dest/OPENSSL-LICENSE.txt")?
+    copy("$ssl/apps/openssl.cnf","$dest/ssl/openssl.cnf")?
+    copy("$ssl/apps/openssl","$dest/bin/openssl")?
+    copy("$sdk/target/$target/release/c2patool","$dest/bin/c2patool")?
+    copy("$d/openssl-4.1.1.sha256","$dest/receipt/openssl-4.1.1.sha256")?
+    copy("$ssl/include/openssl/configuration.h","$dest/receipt/configuration.h")?
+    for f in std.sys.Fs.list(sdk)? {
+        if f.name.starts_with("LICENSE-") || f.name=="Cargo.lock" || f.name=="Cargo.toml" {
+            copy("$sdk/${f.name}","$dest/receipt/${f.name}")?
+        }
+    }
+    let rows=Set.new<str>()
+    for l in tree.lines() { let _=rows.insert(if l.starts_with("c2patool v0.29.1 ") { "c2patool v0.29.1" } else { l.replace(" (*)","") }) }
+    let unique=Vec.new<str>()
+    for l in rows.items_view() { unique.push(l.clone()) }
+    unique.sort()
+    put("$dest/receipt/cargo-tree.txt","${std.text.join(unique,"\n")}\n")?
+    put("$dest/receipt/rustc.txt",isolated(d,"$root/bin/rustc",["-Vv"],vars)?)?
+    for lib in [SSL,CRYPTO] { copy("$ssl/$lib","$dest/lib/$lib")? }
+    let it="/usr/bin/install_name_tool"
+    for f in programs() { tool(dest,"/bin/chmod",["700",f.clone()])? }
+    tool(dest,it,["-id","@loader_path/$CRYPTO","lib/$CRYPTO"])?
+    tool(dest,it,["-id","@loader_path/$SSL","-change","$prefix/lib/$CRYPTO","@loader_path/$CRYPTO","lib/$SSL"])?
+    for name in programs() {
+        if name.starts_with("bin/") {
+            tool(dest,it,["-change","$prefix/lib/$SSL","@executable_path/../lib/$SSL","-change","$prefix/lib/$CRYPTO","@executable_path/../lib/$CRYPTO",name.clone()])?
+        }
+        tool(dest,"/usr/bin/codesign",["--force","--sign","-","--identifier","local.cautio.review.${name.split("/")[1]}","--timestamp=none",name.clone()])?
+    }
+    sums(dest,[])?
+    verify_runtime(dest)?
+    mkdir(out)?
+    tool(dest,"/bin/cp",["-R","bin","lib","ssl","receipt","OPENSSL-LICENSE.txt","$out/"])?
+}

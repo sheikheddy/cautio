@@ -1,0 +1,84 @@
+namespace flight
+// Use the scalar implementation of Blood's SHA-256 on the 32-bit target.
+// A single read buffer is reused for both complete passes.
+priv fn hash_part(mut h:std.crypto.Sha256,p:u32,n:u32) needs { Arm } {
+    let a:[u8;4096]=[0;4096]
+    let at=0u32
+    while at<n {
+        let m=if n-at<4096 { n-at } else { 4096u32 }
+        let _=Arm.readbytes(mut a,p+at,m)
+        h.update(a[0..m.to_u64()])
+        at+=m
+    }
+}
+priv fn digest(p:u32,n:u32,out:u32) needs { Arm } {
+    let h=std.crypto.Sha256.new()
+    hash_part(mut h,p,n)
+    let d=h.finish()
+    let _=Arm.storebytes(out,d,32)
+}
+priv fn open_slot(path:u32,limit:i64)->i32 needs { Arm } {
+    let fd=Arm.open(path,35072,0)
+    if fd<0 { return -1 }
+    let st=buf(256)
+    if Arm.stat(fd,st)!=0 || (get(st+16)&61440)!=32768 || wide(st+48)<1 || wide(st+48)>limit {
+        let _=Arm.close(fd)
+        return -1
+    }
+    fd
+}
+priv fn slot(fd:i32,offset:i64,p:u32,n:u32,key:u32,scratch:u32)->bool needs { Arm } {
+    if fd<0 { return false }
+    let at=0u32
+    while at<n {
+        let k=Arm.pread(fd,p+at,n-at,offset+at.to_i64())
+        if k<=0 { return false }
+        at+=k.to_u32()
+    }
+    digest(p,n,scratch)
+    Arm.compare(key,scratch,32)==0
+}
+priv fn require_input(ok:bool) needs { Arm } { if !ok { Arm.quit(1) } }
+priv fn reader(argc:i32)->i32 needs { Arm } {
+    require_input(argc==1)
+    let table=Arm.ptr("T@TABLE@",84)+1
+    let pin=Arm.ptr("P@TABLE_PIN@",80)+1
+    let scratch=buf(64)
+    let size=wide(table)
+    require_input(size>0 && size<=68719476736)
+    let blocks=((size+1048575)/1048576).to_u32()
+    require_input(get(pin+32)==40+32*blocks)
+    digest(table,40+32*blocks,scratch)
+    require_input(Arm.compare(pin,scratch,32)==0)
+    let first=open_slot(Arm.ptr("replica-1.bin",114),size)
+    let second=open_slot(Arm.ptr("replica-2.bin",114),size)
+    let third=open_slot(Arm.ptr("replica-3.bin",114),size)
+    let p=buf(1048576)
+    let pass=0u32
+    while pass<2 {
+        let h=std.crypto.Sha256.new()
+        let i=0u32
+        let at=0i64
+        while i<blocks {
+            let n=if size-at<1048576 { (size-at).to_u32() } else { 1048576u32 }
+            let key=table+40+32*i
+            require_input(slot(first,at,p,n,key,scratch) || slot(second,at,p,n,key,scratch) || slot(third,at,p,n,key,scratch))
+            hash_part(mut h,p,n)
+            if pass==1 {
+                let j=0u32
+                while j<n {
+                    let count=Arm.out(1,p+j,n-j)
+                    require_input(count>0)
+                    j+=count.to_u32()
+                }
+            }
+            i+=1
+            at+=n.to_i64()
+        }
+        let d=h.finish()
+        let _=Arm.storebytes(scratch,d,32)
+        require_input(at==size && Arm.compare(table+8,scratch,32)==0)
+        pass+=1
+    }
+    0
+}

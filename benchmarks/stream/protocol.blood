@@ -1,0 +1,93 @@
+namespace bench
+
+priv const MODEL: str = "Qwen/Qwen3-8B"
+priv const REV: str = "b968826d9c46dd6066d109eabc6255188de91218"
+priv const HOST: str = "amodo-gigabyte-2"
+priv const PROMPT: str = "Write four short lines about a satellite watching a snowstorm over Ottawa. No title."
+priv const GPU: str = "NVIDIA H200 NVL"
+priv const PURPOSE: str = "cautio.logger.v1"
+priv fn q(s: str) -> str { std.json.encode(s) }
+priv fn hex(s: str, size: u64) -> bool {
+    if s.len() != size { return false }
+    for i in 0..size {
+        let b = s.byte(i)
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+priv fn random_hex(n: u64) -> str needs { std.sys.Random } fails { std.sys.IoError } {
+    try { std.enc.hex_str(std.sys.Random.bytes(n)?) } catch { _ => fail bad("randomness unavailable") }
+}
+priv fn parse(s: str) -> std.json.Cursor fails { std.json.Bad, std.sys.IoError } {
+    let it = std.json.Cursor.new(s)
+    let .Some(_) = it.next_doc()? else { fail bad("missing JSON") }
+    check(it.next_doc()?.is_none(), "trailing JSON")?
+    std.json.Cursor.new(s)
+}
+priv fn get(d: std.json.Cursor, k: str) -> str fails { std.json.Bad } { d.field(k)?.as_str()? }
+priv fn num(d: std.json.Cursor, k: str) -> u64 fails { std.json.Bad } { d.field(k)?.as_u64()? }
+
+// The log profile has integers only. Refuse duplicate keys.
+priv fn canonical(d: std.json.Cursor, skip: str, depth: u64) -> str fails { std.json.Bad, std.sys.IoError } {
+    check(depth < 20, "nested JSON")?
+    let it = d
+    let fields = Vec.new<str>()
+    match d.kind()? {
+        .Object => {
+            let keys = Set.new<str>()
+            while it.next_field()? is .Some(f) {
+                let key = f.key_str()?
+                check(key != "" && keys.insert(key.clone()), "duplicate or empty key")?
+                if key != skip {
+                    let value = canonical(f.value, "", depth + 1)?
+                    fields.push("${q(key)}:$value")
+                }
+            }
+            fields.sort()
+            "{${std.text.join(fields, ",")}}"
+        },
+        .Array => {
+            while it.next_elem()? is .Some(v) { fields.push(canonical(v, "", depth + 1)?) }
+            "[${std.text.join(fields, ",")}]"
+        },
+        .Str => q(d.as_str()?),
+        .Number => "${d.as_u64()?}",
+        .Bool => if d.as_bool()? { "true" } else { "false" },
+        .Null => "null",
+    }
+}
+priv fn canon(s: str) -> str fails { std.json.Bad, std.sys.IoError } { canonical(parse(s)?, "", 0)? }
+priv fn sign(seed: [u8; 32], body: str, domain: str) -> str fails { std.json.Bad, std.sys.IoError } {
+    let msg = canon(body)?
+    let sig = std.enc.hex_str(std.crypto.ed25519_sign_bytes(seed, "$domain$msg"))
+    canon("{\"signature\":\"$sig\",${msg[1..msg.len()]}")?
+}
+priv fn authenticate(key: str, raw: str, domain: str) fails { std.json.Bad, std.sys.IoError } {
+    let doc = parse(raw)?
+    let sig = get(doc, "signature")?
+    check(hex(key, 64) && hex(sig, 128) && canonical(doc, "", 0)? == raw, "bad signature encoding")?
+    let pk: [u8; 32] = [0; 32]
+    let bytes: [u8; 64] = [0; 64]
+    try {
+        let _ = std.enc.hex_decode(key, mut pk)?
+        let _ = std.enc.hex_decode(sig, mut bytes)?
+    } catch { _ => fail bad("bad signature bytes") }
+    let data = canonical(doc, "signature", 0)?
+    check(std.crypto.ed25519_verify_bytes(pk, "$domain$data", bytes) is .Valid, "bad source signature")?
+}
+test "canonical headers sort keys and reject duplicate or trailing fields" {
+    assert canon(r#"{"z":[1,true,null],"a":"x"}"#)? == r#"{"a":"x","z":[1,true,null]}"#
+    for invalid in [r#"{"a":1,"a":2}"#, r#"{"obj":{"a":1,"a":2}}"#, r#"{"a":1} {"b":2}"#] {
+        let parsed: Option<str> = try canon(invalid)
+        assert parsed.is_none()
+    }
+}
+test "canonical headers use sorted keys and bind every field" {
+    let seed: [u8; 32] = [3; 32]
+    let pk = std.enc.hex_32(std.crypto.ed25519_public(seed))
+    let msg = sign(seed, r#"{"id":1}"#, "")?
+    authenticate(pk, msg, "")?
+    let changed: Option<()> = try authenticate(pk, msg.replace(":1,", ":2,"), "")
+    let wrong_domain: Option<()> = try authenticate(pk, msg, "other")
+    assert changed.is_none() && wrong_domain.is_none()
+}

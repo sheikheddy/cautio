@@ -1,0 +1,8 @@
+Package {
+    name: "bench"
+    entry: "bench.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["cu*", "nvml*", "getrusage"]
+        linux: Link { libs: ["cuda", "nvidia-ml", "cublas"] }
+    } }
+}

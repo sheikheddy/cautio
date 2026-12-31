@@ -1,0 +1,78 @@
+namespace ops
+priv const TARGET:str="armv7-unknown-linux-musleabihf"
+priv fn table_data(path:str,key:str)->Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (data,size)=manifest(path,key)?
+    let b=std.bytes.Bytes.new()
+    for i in 0..8 { b.push_byte(((size>>(8*i))&255).to_u8()) }
+    let rows=data.lines()
+    for i in 0..rows.len() {
+        let h=if i==0 { rows[0].split(" ")[2].clone() } else { rows[i].clone() }
+        let .Ok(raw)=try std.enc.hex_decode_vec(h) else { fail reject("digest encoding") }
+        b.push_bytes(raw)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+@derive(Copy)
+priv struct ReaderManifest { path:view str, key:view str }
+priv fn build_reader(tmp:str,edition:ReaderManifest,release:str)->str needs { std.sys.Process,std.sys.Fs,std.sys.Env } fails { std.sys.IoError } {
+    let path=edition.path
+    let key=edition.key
+    let data=table_data(path,key)?
+    flight_tools()?
+    let scratch=std.r#test.TempDir.new_in(tmp,"reader")?
+    defer std.r#test.TempDir.close_quiet(move scratch)
+    let dir=abs(std.r#test.TempDir.path(scratch))?
+    let leaf=flight_ir(dir)?
+    let t=std.bytes.Bytes.new()
+    t.push_byte(84)
+    t.push_bytes(data)
+    let p=std.bytes.Bytes.new()
+    p.push_byte(80)
+    p.push_bytes(std.crypto.sha256(data))
+    for i in 0..4 { p.push_byte(((data.len()>>(8*i))&255).to_u8()) }
+    let marked=ir_literal("T@TABLE@",std.bytes.Bytes.into_vec(move t),leaf)?
+    link_arm(dir,"reader",ir_literal("P@TABLE_PIN@",std.bytes.Bytes.into_vec(move p),marked)?)?
+    let binary=safe("$dir/reader",2097152)?
+    elf(binary)?
+    let sources=Map.new<str,str>()
+    for name in ["host.blood","launch.blood","reader.blood","transfer.blood","package.blood","workspace.blood"] {
+        sources.insert(name.clone(),sha(safe("satellite/arm/$name",1048576)?))
+    }
+    let info=Map.new<str,str>()
+    info.insert("compiler",run(".","blood",["--version"])?.trim().clone())
+    info.insert("clang",run(".","/usr/bin/clang",["--version"])?.trim().clone())
+    info.insert("target",TARGET.clone())
+    info.insert("builder",BUILDER.clone())
+    info.insert("reader_sha256",sha(binary))
+    info.insert("manifest_sha256",key.to_owned())
+    info.insert("table_sha256",sha(data))
+    let json=std.json.encode(info)
+    let record="${json[0..json.len()-1]},\"sources\":${std.json.encode(sources)}}\n"
+    mkdir(release)?
+    publish_bytes("$release/reader",binary)?
+    tool(".","/bin/chmod",["555","$release/reader"])?
+    publish_bytes("$release/build.json",std.bytes.of_str(record))?
+    sha(binary)
+}
+priv fn media_hash(path:str)->str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    inspect_image(fd)?.lines()[0].split(" ")[2].clone()
+}
+priv fn custody(a:Vec<str>)->str needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad } {
+    let table=table_data(a[1],a[2])?
+    let provenance=safe("${a[3]}/build.json",131072)?
+    let info=std.json.Cursor.new(provenance)
+    let binary=safe("${a[3]}/reader",2097152)?
+    elf(binary)?
+    need(info.field("target")?.as_str()?==TARGET && info.field("reader_sha256")?.as_str()?==sha(binary) &&
+         info.field("table_sha256")?.as_str()?==sha(table) && info.field("manifest_sha256")?.as_str()?==a[2],"unmatched build provenance")?
+    "cautio-bench-v1\nboot ${media_hash(a[4])?}\nreader ${sha(binary)}\nbuild ${sha(provenance)}\nmanifest ${a[2]}\nnotes ${media_hash(a[5])?}\n"
+}
+priv fn record_reader(a:Vec<str>)->str needs { std.sys.Fs } fails { std.sys.IoError,std.json.Bad } {
+    let data=custody(a)?
+    if a.len()==7 { publish_bytes(a[6],std.bytes.of_str(data))? }
+    else { need(sha(data)==a[7],"wrong record anchor")? }
+    need(utf(safe(a[6],1024)?)?==data,"incorrect record")?
+    sha(data)
+}

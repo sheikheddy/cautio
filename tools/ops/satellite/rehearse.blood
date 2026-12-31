@@ -1,0 +1,97 @@
+namespace ops
+priv fn remove_container(id:str) needs { std.sys.Process } fails { std.sys.IoError } {
+    call(".","docker",["rm","-f",id.clone()])?
+}
+priv fn inside(id:str,move args:Vec<str>,success:bool)->str needs { std.sys.Process } fails { std.sys.IoError } {
+    let v:Vec<str>=["exec","-u","exp","-w","/home/exp","-e","HOME=/home/exp",id.clone()]
+    for a in args { v.push(a.clone()) }
+    output(command(".","docker",move v),success)?
+}
+priv fn idle(id:str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let table=run(".","docker",["exec",id.clone(),"ps","-o","user,pid,comm"])?
+    for row in table.lines() { need(!row.starts_with("exp "),"surviving process")? }
+}
+priv fn inventory(id:str)->str needs { std.sys.Process } fails { std.sys.IoError } {
+    let paths=inside(id,["find",".","-path","./toGround","-prune","-o","-print"],true)?.lines()
+    paths.sort()
+    let hashes=inside(id,["sha256sum","run","cautio-arm","README.txt","LICENSE","NOTICES.txt","SHA256SUMS"],true)?
+    "${std.text.join(paths,"\n")}\n$hashes"
+}
+@derive(Copy)
+priv struct RehearsalPackage { path:view str, pin_text:view str }
+priv fn rehearse(tmp:str,package_file:RehearsalPackage,out:str) needs { std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Stdio } fails { std.sys.IoError } {
+    let path=package_file.path.to_owned()
+    let pin_text=package_file.pin_text
+    let name=package_id(path)?
+    let data=safe(path,25000000)?
+    need(digest_text(pin_text),"missing independent pin")?
+    let files=package_data(name,data,pin_text)?
+    let src="${abs(tmp)?}/$name.tar.gz"
+    std.sys.Fs.write(src,data)?
+    tool(".","/bin/chmod",["444",src.clone()])?
+    mkdir(out)?
+    let id=run(".","docker",["run","--rm","-d","--pull=never","--platform","linux/arm/v7","--network","none",
+        "--memory","200m","--cpus","1","--pids-limit","32","--security-opt","no-new-privileges","-e","QEMU_CPU=cortex-a9",
+        "-v","$src:/upload.tar.gz:ro",ALPINE,"sleep","700"])?.trim().clone()
+    need(digest_text(id),"container id")?
+    defer remove_container(id)?
+    call(".","docker",["exec",id.clone(),"adduser","-D","-u","1024","exp"])?
+    let _=inside(id,["tar","xzf","/upload.tar.gz"],true)?
+    let before=inventory(id)?
+    let report=""
+    for n in 1..3 {
+        let start=std.sys.Clock.now()
+        let _=inside(id,["./run"],true)?
+        let ns=std.sys.Clock.now()-start
+        need(ns<=240000000000 && inventory(id)?==before,"budget exceeded or inputs changed")?
+        idle(id)?
+        let dir="$out/run-$n"
+        call(".","docker",["cp","$id:/home/exp/toGround",dir.clone()])?
+        let (info,summary)=outputs(dir)?
+        let stats=result_data(files,info,summary)?
+        emit("MATCH $dir\n$stats")?
+        report.push("Run $n passed in ${ns/1000000} ms\n")
+    }
+    let _=inside(id,["rm","toGround/summary.txt"],true)?
+    call(".","docker",["exec","-d","-u","exp","-w","/home/exp","-e","HOME=/home/exp",id.clone(),"./run"])?
+    let stopped=false
+    for _i in 0..50 {
+        let listing=run(".","docker",["exec",id.clone(),"ps","-o","user,pid,comm"])?
+        for row in listing.lines() {
+            if row.starts_with("exp ") && row.contains("cautio-arm") {
+                let pid=row[4..row.len()].trim().split(" ")[0].clone()
+                need(digits(pid),"invalid PID")?
+                call(".","docker",["exec",id.clone(),"kill","-TERM",pid])?
+                stopped=true
+                break
+            }
+        }
+        if stopped { break }
+    }
+    need(stopped,"missed interruption window")?
+    std.sys.Clock.sleep(std.time.Duration {ns:200000000})
+    idle(id)?
+    need(!inside(id,["cat","toGround/run-info.txt"],true)?.contains("status=0"),"stale success after interruption")?
+    let _=inside(id,["mv","toGround","interrupted"],true)?
+    let _=inside(id,["ln","-s","interrupted","toGround"],true)?
+    let _=inside(id,["./run"],false)?
+    let _=inside(id,["rm","toGround"],true)?
+    let _=inside(id,["mv","interrupted","toGround"],true)?
+    let _=inside(id,["truncate","-s","1","README.txt"],true)?
+    let _=inside(id,["./run"],false)?
+    let _=inside(id,["test","!","-e","toGround/summary.txt"],true)?
+    if launcher_type(files)?.contains("expected_arm=") {
+        let _=inside(id,["truncate","-s","1","cautio-arm"],true)?
+        let text=inside(id,["sha256sum","run","cautio-arm","README.txt","LICENSE","NOTICES.txt"],true)?
+        put("$tmp/checksums",text)?
+        call(".","docker",["cp","$tmp/checksums","$id:/home/exp/SHA256SUMS"])?
+        call(".","docker",["exec",id.clone(),"chmod","444","/home/exp/SHA256SUMS"])?
+        let _=inside(id,["sha256sum","-c","SHA256SUMS"],true)?
+        let _=inside(id,["./run"],false)?
+        let _=inside(id,["test","!","-e","toGround/summary.txt"],true)?
+    }
+    idle(id)?
+    report.push("Interruption, redirection and invalid content rejected\n")
+    put("$out/summary.txt",report)?
+    emit(report)?
+}

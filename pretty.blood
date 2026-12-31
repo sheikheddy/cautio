@@ -1,0 +1,9 @@
+namespace cautio.pretty
+
+// The flight entry has no host filesystem, network, clock, process or environment.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, bsqlite.Error } {
+    provide { std.sys.MemFs } {
+        cautio.run_pretty()?
+    }
+}
+

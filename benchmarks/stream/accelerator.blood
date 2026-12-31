@@ -1,0 +1,24 @@
+namespace bench
+pub extern service Device {
+    fn init(flags: u32) -> i32 = "cuInit";
+    fn context(@ptr mut ctx: [u64], dev: i32) -> i32 = "cuDevicePrimaryCtxRetain";
+    fn current(ctx: u64) -> i32 = "cuCtxSetCurrent";
+    fn alloc(@ptr mut ptr: [u64], bytes: u64) -> i32 = "cuMemAlloc_v2";
+    fn upload(dst: u64, @ptr src: [u8], bytes: u64) -> i32 = "cuMemcpyHtoD_v2";
+    fn download(@ptr mut dst: [u8], src: u64, bytes: u64) -> i32 = "cuMemcpyDtoH_v2";
+    fn blas(@ptr mut handle: [u64]) -> i32 = "cublasCreate_v2";
+    fn gemm(h: u64, trans: i32, nt: i32, m: i32, n: i32, k: i32, @ptr alpha: [f32], matrix: u64, ta: i32, lda: i32,
+            x: u64, tb: i32, ldb: i32, @ptr beta: [f32], y: u64, tc: i32, ldc: i32, compute: i32, algo: i32) -> i32 = "cublasGemmEx";
+    fn nvinit() -> i32 = "nvmlInit_v2";
+    fn count(@ptr mut count: [u32]) -> i32 = "nvmlDeviceGetCount_v2";
+    fn handle(i: u32, @ptr mut dev: [u64]) -> i32 = "nvmlDeviceGetHandleByIndex_v2";
+    fn power(dev: u64, @ptr mut out: [u32]) -> i32 = "nvmlDeviceGetPowerUsage";
+    fn energy(dev: u64, @ptr mut out: [u64]) -> i32 = "nvmlDeviceGetTotalEnergyConsumption";
+    fn caps(@ptr mut state: [u32]) -> i32 = "nvmlSystemGetConfComputeCapabilities";
+    fn state(@ptr mut state: [u32]) -> i32 = "nvmlSystemGetConfComputeState";
+    fn ready(@ptr mut flag: [u32]) -> i32 = "nvmlSystemGetConfComputeGpusReadyState";
+    fn name(dev: u64, @ptr mut name: [u8], size: u32) -> i32 = "nvmlDeviceGetName";
+    fn cert(dev: u64, @ptr mut buf: [u8]) -> i32 = "nvmlDeviceGetConfComputeGpuCertificate";
+    fn report(dev: u64, @ptr mut buf: [u8]) -> i32 = "nvmlDeviceGetConfComputeGpuAttestationReport";
+}
+priv fn cuda(rc: i32) fails { std.sys.IoError } { check(rc == 0, "accelerator call failed $rc")? }

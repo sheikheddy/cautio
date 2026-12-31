@@ -1,0 +1,11 @@
+namespace cautio
+pub fn main() needs {std.sys.Fs,std.sys.Env,std.sys.Stdio} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(std.os.args()[0],.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    provide {DarwinAccess} {
+        let a=darwin_access(fd.borrow().raw_fd(),.Private)
+        let b=darwin_access(fd.borrow().raw_fd(),.Trusted)
+        std.sys.Stdio.write_out(if a {"1 "} else {"0 "})?
+        std.sys.Stdio.write_out(if b {"1"} else {"0"})?
+    }
+}

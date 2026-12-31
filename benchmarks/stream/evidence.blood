@@ -1,0 +1,132 @@
+namespace bench
+
+priv fn challenge(c: Chain, i: u64, policy: str, salt: str, p: Approval) -> str fails { std.sys.IoError,std.json.Bad } {
+    check(hex(salt,64) && hex(policy,64) && i<c.points.len(),"invalid challenge")?
+    let prefix = sha(c.raw[0..c.points[i]])
+    let count = c.raw[0..c.points[i]].lines().len()
+    let platform = if p.pin=="" { "" } else { "\"platform_pin\":${q(p.pin)}," }
+    canon("{${platform}\"purpose\":\"$PURPOSE\",\"run\":${q(c.run)},\"key\":${q(c.key)},\"index\":0,\"software\":${q(c.sw)},\"software_pin\":${q(policy)},\"prefix\":\"$prefix\",\"receipt\":${q(c.receipts[i])},\"records\":$count,\"salt\":${q(salt)}}")?
+}
+priv fn evidence_meta(pin: str, policy: str, raw: str) -> str {
+    "{\"purpose\":\"$PURPOSE\",\"capture_pin\":${q(pin)},\"software_pin\":${q(policy)},\"sha256\":\"${sha(raw)}\"}"
+}
+priv fn b64(s: str) -> Vec<u8> fails { std.sys.IoError } {
+    try { std.enc.base64_decode_vec(s,.Standard)? } catch { _ => fail bad("invalid base64") }
+}
+priv fn der_int(mut b: std.bytes.Bytes, x: [u8]) {
+    let start = 0u64
+    while start+1<x.len() && x[start]==0 { start+=1 }
+    b.push_byte(2)
+    b.push_byte((x.len()-start+if x[start]>=128 {1u64} else {0u64}).to_u8())
+    if x[start]>=128 { b.push_byte(0) }
+    b.push_bytes(x[start..x.len()])
+}
+// NVML can include trailing NUL padding in attestationCertChainSize.
+priv fn pem_chain(b: [u8]) -> str fails { std.sys.IoError } {
+    check(b.len()<=5120,"oversize GPU certificate chain")?
+    let n = b.len()
+    while n>0 && b[n-1]==0 { n-=1 }
+    let pem = text(b[0..n])?
+    check(n>0 && !pem.contains("\0"),"empty or embedded NUL in GPU certificate chain")?
+    pem
+}
+// Only validate the certificate path and nonce signature here. Firmware appraisal is separate.
+priv fn hopper(tmp: str, device: std.json.Cursor, nonce: str) -> str
+    needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad } {
+    let chain64 = get(device,"chain")?
+    let r = b64(get(device,"report")?)?
+    let n = r.len()
+    check(n>=175 && n<=8192 && std.enc.hex_str(r[0..4])=="11e001ff" && std.enc.hex_str(r[4..36])==nonce &&
+          std.enc.hex_str(r[36..39])=="001160" && r[41]!=0,"unexpected Hopper report")?
+    let pos = 77+(le(r,42)&16777215)
+    check(pos+2<=n-96 && pos+2+(le(r,pos)&65535)==n-96,"bad measurement boundaries")?
+    let chain = pem_chain(b64(chain64)?)?.split("-----END CERTIFICATE-----")
+    check(chain.len()>=3 && chain.len()<=9 && chain[chain.len()-1].trim()=="","incomplete certificate path")?
+    let issuers = ""
+    for i in 0..chain.len()-1 {
+        let cert = "${chain[i].trim()}\n-----END CERTIFICATE-----\n"
+        check(cert.starts_with("-----BEGIN CERTIFICATE-----") && cert.split("-----BEGIN").len()==2, "invalid certificate block")?
+        if i==0 { put("$tmp/leaf.pem",cert)? }
+        else if i==chain.len()-2 {
+            let root = cert.replace("-----BEGIN CERTIFICATE-----","").replace("-----END CERTIFICATE-----","").replace("\n","").replace("\r","")
+            check(sha(b64(root)?)=="102bf659d5419614c9d8e6aecebc80454eb26b1df6a769ac720b9a690b167b48","wrong NVIDIA root")?
+            put("$tmp/root.pem",cert)?
+        } else { issuers.push(cert) }
+    }
+    let args: Vec<str> = ["verify","-trusted","root.pem"]
+    if issuers!="" { put("$tmp/issuers.pem",issuers)?; args.push("-untrusted"); args.push("issuers.pem") }
+    args.push("leaf.pem")
+    let _ = tool(tmp,"openssl",move args)?
+    let leaf = tool(tmp,"openssl",["x509","-in","leaf.pem","-text","-noout"])?
+    check(leaf.contains("GH100 ") && leaf.contains("ASN1 OID: secp384r1"),"wrong signer")?
+    let key = tool(tmp,"openssl",["x509","-in","leaf.pem","-pubkey","-noout"])?
+    put("$tmp/key.pem",key)?
+    ecc_pair(tmp,r.slice(0,n-96),r[n-96..n-48],r[n-48..n],"key.pem")?
+    sha(key)
+}
+priv fn check_gpu(tmp: str, device: std.json.Cursor, index: u64, nonce: str) -> str
+    needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad } {
+    check(get(device,"host")?==HOST && get(device,"model")?==GPU && num(device,"index")?==index,"wrong GPU")?
+    let have_cert = num(device,"certificate_rc")?==0
+    let have_report = num(device,"report_rc")?==0
+    check(device.opt_str("chain")?.is_some()==have_cert && device.opt_str("report")?.is_some()==have_report,"inconsistent GPU result")?
+    if !have_cert || !have_report { return "" }
+    hopper(tmp,device,nonce)?
+}
+priv fn reply(tmp: str, c: Chain, request: str, raw: str) -> str
+    needs { std.sys.Fs,std.sys.Process } fails { std.sys.IoError,std.json.Bad } {
+    authenticate(c.key,raw,"cautio.evidence.v1\0")?
+    let r = parse(raw)?
+    let nonce = sha(request)
+    let device = r.field("device")?
+    let cpu = r.field("cpu")?
+    check(get(r,"nonce")?==nonce && get(r,"report_data")?==report_data(nonce,canonical(device,"",0)?)?,"wrong evidence challenge")?
+    if cpu.opt_str("blob")? is .Some(blob) {
+        let bytes = b64(blob)?
+        check(!bytes.is_empty() && bytes.len()<=65536 && get(cpu,"provider")?!="","bad guest report")?
+        cpu.field("errno")?.as_null()?
+    } else {
+        check(num(cpu,"errno")?>0,"missing CPU status")?
+        cpu.field("provider")?.as_null()?
+    }
+    check_gpu(tmp,device,0,nonce)?
+}
+@derive(Copy)
+priv struct ReviewPins { capture: view str, policy: view str }
+priv fn review(tmp: str, dir: str, evidence: str, pins: ReviewPins, pcy: Approval, partial: bool) -> Chain
+    needs { std.sys.Fs,std.sys.Process,std.sys.Clock } fails { std.sys.IoError,std.json.Bad } {
+    let pin = pins.capture
+    let policy = pins.policy
+    let c = verify(tmp,dir,pin,partial)?
+    check(!partial || c.count==1,"expected the start checkpoint only")?
+    check(pcy.pin=="" || c.single,"requires a measured single-GPU guest")?
+    let public = text(bounded("$dir/public.json",8192)?)?
+    check(sha(public)==pin && std.sys.Fs.list(evidence)?.len()==2,"wrong evidence inventory")?
+    let certs = text(parse(public)?.field("certs")?.raw()?)?
+    let raw = text(bounded("$evidence/evidence.jsonl",1572864)?)?
+    let manifest = bounded("$evidence/evidence.c2pa",65536)?
+    let _ = validate(tmp,raw,manifest,certs,evidence_meta(pin,policy,raw))?
+    let data = parse(raw)?
+    let p = data.field("profile")?
+    check(get(p,"purpose")?==PURPOSE && sha(canonical(p,"",0)?)==policy && sha(canonical(p.field("guest")?,"",0)?)==c.sw,"software mismatch")?
+    let rows = data.field("checkpoints")?
+    let salts = Set.new<str>()
+    let gpu = ""
+    let instance = ""
+    for i in 0..c.points.len() {
+        let .Some(row) = rows.next_elem()? else { fail bad("missing hardware response") }
+        let req = row.field("request")?
+        let salt = get(req,"salt")?
+        let expected = challenge(c,i,policy,salt,pcy)?
+        check(salts.insert(move salt) && canonical(req,"",0)?==expected,"altered challenge")?
+        let response = text(row.field("reply")?.raw()?)?
+        let observed = reply(tmp,c,expected,response)?
+        if pcy.pin!="" { hardware(tmp,pcy,row.field("reply")?,observed,mut instance)? }
+        if observed!="" {
+            check(gpu=="" || gpu==observed,"GPU changed")?
+            gpu=move observed
+        }
+    }
+    check(rows.next_elem()?.is_none(),"extra hardware response")?
+    c
+}

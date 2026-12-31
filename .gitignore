@@ -1,19 +1,40 @@
+# Blood compiler state and local executables
 .blood/
-/.b2-link-*/
+.b2-link-*/
+/build/
+/dist/
+/cautio
+/cautio-signer-test
+/sign
+/blood_tui
+/archive-search
+/archive-search.previous
+
+# Native build products and debug symbols
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dSYM/
 *.exe
 *.dll
 *.pdb
 *.lib
 *.exp
-*.o
-*.obj
-/cautio
-/blood_tui
-/archive-search
-/archive-search.previous
+
+# Python tooling
+__pycache__/
+*.py[cod]
+.venv/
+/venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
 
 # Local archives, search indexes and usage data
-/.cautio-local/
+.cautio-local/
+.cache/cautio/
 /automation/search/
 /data/
 /recovery/
@@ -27,13 +48,27 @@
 *.warc
 *.warc.gz
 
-# Local settings and logs
+# Private signing material, checkpoints and local validation output
 .cautio-trust/
-key.pem
-signer.pem
+.cautio-passphrase
+*.passphrase
+*.pem
+*.key
+*.p12
+*.pfx
+*.keychain-db
 *.p7m
+*.crjson
+/checkpoint.svg
+receipt-deps.cdx.json
+grype.json
+
+# Local configuration, logs and editor files
 .env
 .env.*
 !.env.example
+!.env.template
 *.log
 .DS_Store
+*.swp
+*.swo

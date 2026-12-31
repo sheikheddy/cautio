@@ -1,0 +1,96 @@
+namespace ops
+priv fn fixture()->str {
+    let data=""
+    for i in 0..16384 {
+        let c=if i>=9334 && i<=9344 {60+i-9334} else {45+i%8}
+        let kind=if c==70 { "seppThermalWarning" } else { "sample" }
+        data.push("{\"seq\":$i,\"t_s\":${i*30},\"sepp_C\":$c,\"gnss_sats\":${6+i%5},\"event\":\"$kind\"}\n")
+    }
+    data
+}
+priv fn whole_lines(data:str,search:str,budget:u64)->str {
+    let end=0u64
+    let pos=0u64
+    for line in data.split("\n") {
+        pos+=line.len()
+        if pos<data.len() { pos+=1 }
+        if line.contains(search) { end=pos }
+    }
+    let start=if end>budget {end-budget} else {0u64}
+    while start>0 && start<end && data.byte(start-1)!=10 { start+=1 }
+    data[start..end].clone()
+}
+@derive(Copy)
+priv struct ContextTarget { exe:view str, path:view str }
+priv fn window(target:ContextTarget,data:str,term:str,budget:str,invalid:bool)->str needs { std.sys.Process,std.sys.Fs } fails { std.sys.IoError } {
+    let exe=target.exe.to_owned()
+    let path=target.path
+    put(path,data)?
+    let cmd=command(".",exe,["context",term.clone(),path.to_owned()])
+    if budget!="" { cmd.args.push(budget.clone()) }
+    cmd.timeout_ns=15000000000
+    let r=std.sys.run_bytes(cmd,65537)?
+    need(!r.timed_out && !r.truncated,"context timeout or excess output")?
+    if invalid {
+        need(r.status is .Code {code} && !(r.status is .Code {code:0}) && r.stdout.is_empty(),"invalid input accepted $budget $term")?
+        return ""
+    }
+    let want=whole_lines(data,term,if budget=="" {500u64} else {integer(budget)?})
+    need(r.status is .Code {code:0} && r.stderr.is_empty() && utf(r.stdout)?==want,"incorrect context $budget $term")?
+    want
+}
+priv fn context_suite(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio } fails { std.sys.IoError } {
+    let p="$tmp/events.log"
+    let target=ContextTarget { exe:exe, path:p }
+    let data=fixture()
+    let packet=window(target,data,"seppThermalWarning","",false)?
+    let expected="packet=[${std.text.join(packet.lines(),",")}]"
+    need(transcript("compare")?.contains(expected) && packet.lines().len()==7,"desktop and flight disagree")?
+    let recent=data.split(packet)[0].clone()
+    need(window(target,"$recent$packet","seppThermalWarning","",false)?==packet,"recent events")?
+    for n in ["496","497"] { let _=window(target,data,"seppThermalWarning",n,false)? }
+    let _=window(target,data,"seppthermalwarning","",false)?
+    for n in 0..32 {
+        let ending=if n%2==0 {"\n"} else {"\r\n"}
+        let rows="warning earlier$ending"
+        for j in 0..(1+n%11) {
+            let token=if j%4==0 {"Δ"} else if j%4==1 {"温度"} else if j%4==2 {"quiet"} else {""}
+            for _r in 0..(1+(j+n)%8) { rows.push(token) }
+            rows.push(ending)
+        }
+        let hit="warning "
+        for _r in 0..(1+n%9) { hit.push("測") }
+        if n%3!=0 { hit.push(ending) }
+        rows.push(hit)
+        if n%3!=0 { rows.push("later$ending") }
+        let _=window(target,rows,"warning","${hit.len()+n}",false)?
+        let _=window(target,rows,"warning","${hit.len()-1}",true)?
+    }
+    for block in [65536u64,131072] {
+        for i in 0..9 {
+            let tail=utf(repeated(46,block+i-14))?
+            let _=window(target,"warn earlier\nΔ prev\r\nwarn here\n$tail","warn","19",false)?
+        }
+    }
+    let _=window(target,"abc\nabc\n","abc","4",false)?
+    let _=window(target,"\n\nlast","last","6",false)?
+    let _=window(target,"${utf(repeated(10,70000))?}X","X","65536",false)?
+    let _=window(target,"","abc","",false)?
+    let _=window(target,"other\n","absent","",false)?
+    let _=window(target,"before\nwarn\n${utf(repeated(46,10000000))?}","warn","",false)?
+    let _=window(target,"warn\n${utf(repeated(120,131072))?}warn\n","warn","",true)?
+    for s in ["warn\x1b[31m\n","warn\rhidden\n","warn\u{202e}hidden\n"] { let _=window(target,s,"warn","",true)? }
+    let _=window(target,"α\nκρίση\n","κρίση","13",false)?
+    call(".","/bin/ln",["-s",p.clone(),"$tmp/link"])?
+    std.sys.Fs.write(p,[119u8,97,114,110,255,10])?
+    for path in [p.clone(),"$tmp/link"] {
+        let r=std.sys.run_bytes(command(".",exe,["context","warn",path.clone()]),4096)?
+        need(!(r.status is .Code {code:0}) && r.stdout.is_empty(),"invalid input or link")?
+    }
+    for limit in ["0","-1","65537","18446744073709551616","xyz"] { let _=window(target,data,"sample",limit,true)? }
+    emit("PASS context boundaries, UTF-8, event packet and byte budgets")?
+}
+test "whole record oracle preserves CRLF and skips partial records" {
+    assert whole_lines("a\r\nb\nc","b",5)=="a\r\nb\n"
+    assert whole_lines("a\r\nb\nc","b",4)=="b\n"
+}

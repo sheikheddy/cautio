@@ -1,0 +1,11 @@
+bench.Hopper state includes measurements and opaque attributes while tolerating NVML padding
+bench.Mac nonce binds the receipt bytes session key and platform approval
+bench.SNP fields bind the guest launch CPU privilege policy and challenge
+bench.attention normalizes each head across both cached values
+bench.canonical headers sort keys and reject duplicate or trailing fields
+bench.canonical headers use sorted keys and bind every field
+bench.dual signing
+bench.fixed telemetry corpus and unique marker
+bench.guest command keeps identity host and executable distinct
+bench.production requires a ready single H200 and SNP with debug off
+bench.verified context honors byte limits and returns whole signed rows

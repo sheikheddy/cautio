@@ -5,7 +5,6 @@ priv const PICKER_MAX_PREVIEW_LINES: u64 = 2000
 
 priv struct PickerRow { id: str, stamp: str, title: str, url: str }
 
-@derive(Copy)
 priv struct PickerLayout {
     framed: bool, wide: bool, has_preview: bool, has_status: bool,
     input_x: u64, input_row: u64, input_w: u64,
@@ -25,6 +24,7 @@ priv struct PickerState {
 }
 
 priv enum PickerOutcome { Selected { url: str }, Cancelled, NotTty }
+@derive(Copy)
 priv struct WrappedLine { start: u64, end: u64, para: u64, first: bool }
 
 priv fn sub_sat(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
@@ -41,10 +41,12 @@ priv fn parse_picker_rows(raw: str) -> Vec<PickerRow> {
     out
 }
 
-priv fn picker_state_new(scope: str, prompt: str, hint: str, initial: str) -> PickerState {
+priv struct PickerLabels { prompt: str, hint: str }
+
+priv fn picker_state_new(scope: str, labels: PickerLabels, initial: str) -> PickerState {
     let q = clean_field(initial)
     let cur = q.len()
-    PickerState { scope: scope.clone(), archive_dir: "", folder_dir: "", prompt: prompt.clone(), hint: hint.clone(), query: q, cur }
+    PickerState { scope: scope.clone(), archive_dir: "", folder_dir: "", prompt: clean_field(labels.prompt), hint: clean_field(labels.hint), query: q, cur }
 }
 
 priv fn picker_apply_results(mut s: PickerState, raw: str) {
@@ -395,7 +397,8 @@ priv fn picker_draw(mut g: terminal.Grid, mut s: PickerState, look: terminal.Loo
                 let cw = sub_sat(lw, 3)
                 if cw > 0 {
                     let ti_s = if sel { st_sti } else { st_txt }
-                    if cw < 32 || row.url == "" {
+                    let labeled = row.title.ends_with("]") && row.title.contains(" [")
+                    if cw < 32 || row.url == "" || row.url == row.title || is_x_title(row.title) || labeled {
                         let _ = terminal.put_str_fit(mut g, lx + 2, y, cw, row.title, ti_s, .Right)
                     } else {
                         let ex = terminal.put_str_fit(mut g, lx + 2, y, std.num.max<u64>(14, (cw * 2) / 3), row.title, ti_s, .Right)
@@ -422,6 +425,7 @@ priv fn picker_draw(mut g: terminal.Grid, mut s: PickerState, look: terminal.Loo
         terminal.push_clip(mut g, lay.preview)
         picker_sync_hl(mut s)
         let needle = if s.query.trim() != "" { std.text.ascii_lower_str(s.query.trim()) } else { "" }
+        let body_start: u64 = if s.folder_dir == "" { 6 } else { 3 }
         for off in 0..ph {
             let idx = s.prev_scroll + off
             if idx >= wrapped.len() { break }
@@ -429,7 +433,7 @@ priv fn picker_draw(mut g: terminal.Grid, mut s: PickerState, look: terminal.Loo
             let seg = s.prev_body[wl.start..wl.end]
             let y = py + off
             if wl.para == 0 { let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_ti) }
-            else if wl.para <= 3 && wl.first {
+            else if wl.para < body_start && wl.para <= 3 && wl.first {
                 match (try seg.find(": ")) {
                     .Ok(c) => {
                         let a = terminal.put_str_range(mut g, px, y, pw2, seg, 0, c + 2, st_q)
@@ -437,8 +441,8 @@ priv fn picker_draw(mut g: terminal.Grid, mut s: PickerState, look: terminal.Loo
                     }
                     .Err { .. } => { let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_txt) }
                 }
-            } else if wl.para == 5 { let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_acc) }
-            else if wl.para >= 6 {
+            } else if wl.para == 5 && s.folder_dir == "" { let _ = terminal.put_str_clipped(mut g, px, y, pw2, seg, st_acc) }
+            else if wl.para >= body_start {
                 match s.hl_matcher {
                     .Some(m) => draw_highlighted_regex(mut g, px, y, pw2, seg, m, st_txt, st_hi),
                     .None => draw_highlighted(mut g, px, y, pw2, seg, needle, st_txt, st_hi),
@@ -450,35 +454,42 @@ priv fn picker_draw(mut g: terminal.Grid, mut s: PickerState, look: terminal.Loo
     }
 
     if lay.framed && g.cols >= 48 {
-        let foot = if g.cols >= 68 {
-            " ↑/↓ select · Ctrl+R regex · Shift+↑/↓ preview · Enter open · Esc quit "
+        let foot = if g.cols >= 80 {
+            " ↑/↓ select · Ctrl+R regex · Shift+↑/↓ preview · Enter print URL · Esc quit "
+        } else if g.cols >= 62 {
+            " ↑/↓ select · Ctrl+R regex · Enter print URL · Esc quit "
         } else {
-            " ↑/↓ select · Ctrl+R regex · Enter open · Esc quit "
+            " ↑/↓ select · Enter print URL · Esc quit "
         }
         let fw = ui.tokens.str_width_with(foot, g.width_method)
         if g.cols > fw + 4 { let _ = terminal.put_str_clipped(mut g, g.cols - fw - 2, g.rows - 1, fw, foot, st_bdr) }
     }
 }
 
-priv fn picker_fetch_spec(s: PickerState, spec: QuerySpec) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+priv fn close_memory(move memory: Vec<bsqlite.Database>) needs { std.sys.Fs } {
+    for db in move memory { bsqlite.Database.close(move db) }
+}
+
+priv fn picker_fetch_spec(s: PickerState, spec: QuerySpec, mut memory: Vec<bsqlite.Database>) -> Option<str> needs { std.sys.Fs, DarwinAccess, std.sys.Env } {
     (try {
-        if s.folder_dir != "" { folder_search_spec(s.folder_dir, spec)? }
+        if !memory.is_empty_linear() { folder_search_db(mut memory[0], spec)? }
+        else if s.folder_dir != "" { folder_search_spec(s.folder_dir, spec)? }
         else if s.archive_dir != "" { search_in_spec(s.archive_dir, spec, s.scope)? }
         else { search_in_spec(archive_root(), spec, s.scope)? }
     }).ok()
 }
 
-priv fn picker_run_search(mut s: PickerState) needs { std.sys.Fs, std.sys.Env } {
+priv fn picker_run_search(mut s: PickerState, mut memory: Vec<bsqlite.Database>) needs { std.sys.Fs, DarwinAccess, std.sys.Env } {
     let spec = compile_query(s.query, s.regex_mode)
     if spec is QuerySpec.Invalid { msg } {
         s.hl_q = s.query.clone(); s.hl_re = s.regex_mode; s.hl_ready = true; s.hl_matcher = .None
         s.rows = Vec.new<PickerRow>(); s.selected = 0; s.list_scroll = 0; s.dirty = false; s.due_ns = 0
-        s.status = "Invalid regex: $msg"; s.warn = true
+        s.status = "Invalid regex: ${clean_field(msg)}"; s.warn = true
         s.prev_id = ""; s.prev_q = s.query.clone(); s.prev_re = s.regex_mode
-        s.prev_body = "Invalid regular expression:\n$msg\n"; s.prev_scroll = 0; s.rev += 1
+        s.prev_body = "Invalid regular expression:\n${clean_field(msg)}\n"; s.prev_scroll = 0; s.rev += 1
         return
     }
-    let fetched = picker_fetch_spec(s, spec)
+    let fetched = picker_fetch_spec(s, spec, mut memory)
     s.hl_q = s.query.clone(); s.hl_re = s.regex_mode; s.hl_ready = true
     s.hl_matcher = match move spec { QuerySpec.Regex { matcher, .. } => .Some(move matcher), _ => .None }
     match fetched {
@@ -491,7 +502,7 @@ priv fn picker_run_search(mut s: PickerState) needs { std.sys.Fs, std.sys.Env } 
     }
 }
 
-priv fn picker_sync_preview(mut s: PickerState) needs { std.sys.Fs, std.sys.Env } {
+priv fn picker_sync_preview(mut s: PickerState, mut memory: Vec<bsqlite.Database>) needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env } {
     if s.rows.is_empty() || s.selected >= s.rows.len() {
         if s.prev_id != "" { s.prev_id = ""; s.prev_q = s.query.clone(); s.prev_re = s.regex_mode; s.prev_body = "No matching items\n"; s.prev_scroll = 0; s.rev += 1 }
         return
@@ -500,7 +511,8 @@ priv fn picker_sync_preview(mut s: PickerState) needs { std.sys.Fs, std.sys.Env 
     if id == s.prev_id && s.query == s.prev_q && s.regex_mode == s.prev_re { return }
     let spec = compile_query(s.query, s.regex_mode)
     let body = (try {
-        if s.folder_dir != "" { folder_preview_text_spec(s.folder_dir, id, spec)? }
+        if !memory.is_empty_linear() { folder_preview_db(mut memory[0], s.folder_dir, id, spec, true, .Picker)? }
+        else if s.folder_dir != "" { folder_preview_text_spec(s.folder_dir, id, spec, .Picker)? }
         else if s.archive_dir != "" { preview_text_in_spec(s.archive_dir, id, spec)? }
         else { preview_text_in_spec(archive_root(), id, spec)? }
     }).ok() ?? "Preview unavailable.\n"
@@ -511,30 +523,66 @@ priv fn picker_warn(mut s: PickerState, msg: str) {
     s.status = msg.clone(); s.warn = true; s.done = false; s.accepted = false; s.rev += 1
 }
 
-priv fn picker_accept(mut s: PickerState, root: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
-    if s.dirty { picker_run_search(mut s) }
+priv fn snapshot_url(base: str, stamp: str) -> str {
+    if !snapshot_stamp(stamp) { return "" }
+    let offset: u64 = if base.starts_with("https://") { 8 } else if base.starts_with("http://") { 7 } else { return "" }
+    let host = base[offset..base.len()].clone()
+    if host == "" || host.starts_with("/") || host.starts_with(":") { return "" }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '.' && b != '-' && b != '_' && b != ':' &&
+            b != '[' && b != ']' && b != '/' && b != '~' { return "" }
+    }
+    for part in host.split("/") { if part == "." || part == ".." { return "" } }
+    let sep = if base.ends_with("/") { "" } else { "/" }
+    "${base}${sep}archive/$stamp/index.html"
+}
+
+priv fn selected_archive_url(base: str, row: PickerRow) -> str
+    needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, bsqlite.Error } {
+    if row.id.len() != 32 || !std.enc.is_lower_hex(row.id) || !snapshot_stamp(row.stamp) { return "" }
+    let .Some(source) = locate(base, row.id)? else { return "" }
+    let root = std.sys.Fs.resolve(source.path)?
+    let db = bsqlite.Database.open("$root/data/index.sqlite3")?
+    defer bsqlite.Database.close(move db)
+    let meta = db.query_params("SELECT timestamp,url,title FROM core_snapshot WHERE id=?", [bsqlite.OwnedVal.text(row.id)])?
+    if meta.len() != 1 { return "" }
+    let fields = meta.rows[0].vals
+    if fields[0].as_str() != .Some(row.stamp.clone()) || fields[1].as_str() != .Some(row.url.clone()) ||
+        archive_title(fields[2].as_str().unwrap_or(""), row.url) != row.title { return "" }
+    if !source.local {
+        return snapshot_url(std.sys.Env.var("ARCHIVEBOX_URL").unwrap_or("http://127.0.0.1:8000"), row.stamp)
+    }
+    let file = regular_path(root, "data/archive/${row.stamp}/index.html")?
+    if file == "" || file_url(file) != row.url { return "" }
+    file_url(file)
+}
+
+priv fn picker_accept(mut s: PickerState, root: str, mut memory: Vec<bsqlite.Database>) -> Option<str> needs { std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Clock } {
+    if s.dirty { picker_run_search(mut s, mut memory) }
     if s.rows.is_empty() || s.selected >= s.rows.len() { picker_warn(mut s, "No selection; edit query or Esc quits"); return .None }
-    let (id, stamp) = (s.rows[s.selected].id.clone(), s.rows[s.selected].stamp.clone())
+    let row = s.rows[s.selected]
+    let line = "${row.id}\t${row.stamp}\t${row.title}\t${row.url}\n"
     let started = std.perf.now_ns()
     let spec = compile_query(s.query, s.regex_mode)
-    if spec is QuerySpec.Invalid { msg } { picker_warn(mut s, "Invalid regex: $msg"); return .None }
-    let .Some(fresh) = picker_fetch_spec(s, spec) else { picker_warn(mut s, "Search failed during recheck; try again or Esc quits"); return .None }
-    if !std.text.contains("\n$fresh", "\n$id\t$stamp\t") {
+    if spec is QuerySpec.Invalid { msg } { picker_warn(mut s, "Invalid regex: ${clean_field(msg)}"); return .None }
+    let .Some(fresh) = picker_fetch_spec(s, spec, mut memory) else { picker_warn(mut s, "Search failed during recheck; try again or Esc quits"); return .None }
+    if !std.text.contains("\n$fresh", "\n$line") {
         picker_apply_results(mut s, fresh)
         picker_warn(mut s, "Results changed; select again or Esc quits")
         return .None
     }
-    if s.folder_dir != "" {
-        let found: Option<str> = try { .Some(folder_locate_url(s.folder_dir, id)?) } catch { _ => .None }
-        match found {
-            .Some(u) => if u != "" { return .Some(u) } else { picker_warn(mut s, "File no longer exists on disk"); return .None }
-            .None => { picker_warn(mut s, "File could not be located"); return .None }
-        }
+    let target = (try {
+        if !memory.is_empty_linear() { folder_locate_db(mut memory[0], s.folder_dir, row)? }
+        else if s.folder_dir != "" { folder_locate_url(s.folder_dir, row)? }
+        else { selected_archive_url(root, row)? }
+    }).ok() ?? ""
+    if target == "" {
+        picker_warn(mut s, "Selection changed or link is unsafe or missing")
+        return .None
     }
-    let loc: Option<str> = try { let (_, p) = locate(root, id)?; .Some(p) } catch { _ => .None }
-    let .Some(priv_link) = loc else { picker_warn(mut s, "Snapshot could not be located"); return .None }
-    completed(root, s.query, s.scope, fresh, started)
-    .Some(if priv_link != "" { priv_link } else { "${std.sys.Env.var("ARCHIVEBOX_URL").unwrap_or("http://127.0.0.1:8000")}/archive/$stamp/index.html" })
+    if s.folder_dir == "" { let _ = record_search_if_enabled(root, SearchTerms { query: s.query, scope: s.scope }, fresh, started) }
+    .Some(target)
 }
 
 priv fn picker_drain(mut u: terminal.Screen, mut s: PickerState, chunk: [u8], now: u64) {
@@ -546,7 +594,7 @@ priv fn picker_drain(mut u: terminal.Screen, mut s: PickerState, chunk: [u8], no
     }
 }
 
-priv fn picker_session(mut state: PickerState, root: str) -> PickerOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn picker_session(mut state: PickerState, root: str, mut memory: Vec<bsqlite.Database>) -> PickerOutcome needs { std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let caps = terminal.caps_from_env()
     let no_ctty: i32 = if std.os.linux() { 0x100 } else { 0x20000 }
     let tty_fd: i32 = (try std.os.Libc.open("/dev/tty", std.os.O_RDWR | no_ctty, 0u32)).ok() ?? -1
@@ -561,8 +609,8 @@ priv fn picker_session(mut state: PickerState, root: str) -> PickerOutcome needs
         let empty: [u8; 0] = []
         let out = PickerOutcome.Cancelled
         loop {
-            if state.dirty && h.now() >= state.due_ns { picker_run_search(mut state) }
-            picker_sync_preview(mut state)
+            if state.dirty && h.now() >= state.due_ns { picker_run_search(mut state, mut memory) }
+            picker_sync_preview(mut state, mut memory)
             if u.stale(state.rev) { picker_draw(mut u.grid, mut state, u.look) }
             let bytes = u.present(state.rev)
             if !h.show(mut u, bytes) { break }
@@ -572,7 +620,7 @@ priv fn picker_session(mut state: PickerState, root: str) -> PickerOutcome needs
             else { u.keys_from_start(); picker_drain(mut u, mut state, empty, h.now()) }
             if state.done {
                 if !state.accepted { out = PickerOutcome.Cancelled; break }
-                if picker_accept(mut state, root) is .Some(url) { out = PickerOutcome.Selected { url }; break }
+                if picker_accept(mut state, root, mut memory) is .Some(url) { out = PickerOutcome.Selected { url }; break }
             }
         }
         out
@@ -582,37 +630,48 @@ priv fn picker_session(mut state: PickerState, root: str) -> PickerOutcome needs
     res
 }
 
-priv fn run_picker(source: SourceMode, scope: str, initial: str, regex_mode: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError, bsqlite.Error } {
+priv fn archive_picker_state(root: str, scope: str, initial: str) -> PickerState needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = Vec.new<str>()
+    let indexed = false
+    for collection in collections(root, scope)? {
+        names.push(collection.name.clone())
+        if has_index(collection.path)? { indexed = true }
+    }
+    let prompt = if scope == "all" || names.is_empty() { "All collections" } else { names[0].clone() }
+    let hint = if !indexed { "Metadata only | Run cautio index for full text" }
+               else { "Ctrl+R regex | Enter prints link" }
+    if scope == "all" && !names.is_empty() { hint = "${std.text.join(names, " + ")} | $hint" }
+    let s = picker_state_new(scope, PickerLabels { prompt, hint }, initial)
+    s.archive_dir = root.clone()
+    s
+}
+
+priv fn run_picker(source: SourceMode, scope: str, initial: str, regex_mode: bool, mut memory: Vec<bsqlite.Database>) needs { std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Stdio, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { std.sys.IoError } {
     let (root, state) = match source {
         SourceMode.ArchiveBox { root } => {
-            let prompt = if scope == "recovery" { "Recovery" } else if scope == "history" { "History" } else { "ArchiveBox" }
-            let hint = if scope == "recovery" { "Private backups | Type to search (Ctrl+R regex) | Enter prints local link | Esc quits" }
-                       else if scope == "history" { "Private visits | Search title site or date | Enter prints local link" }
-                       else if has_library("$root/htu")? { "ArchiveBox | cautio history or cautio recovery for local collections | Enter prints local link" }
-                       else if has_library("$root/recovery")? { "ArchiveBox + backups | cautio recovery for backups only | Enter prints local link" }
-                       else if has_index(root)? { "Type to search (Ctrl+R regex or /pattern/) | arrows select | Enter prints local link" }
-                       else { "Metadata only | Run cautio index for full text | Enter prints local link | Esc quits" }
-            let s = picker_state_new(scope, prompt, hint, initial)
-            s.archive_dir = root.clone()
+            let s = archive_picker_state(root, scope, initial)?
             s.regex_mode = regex_mode
             (root.clone(), s)
         }
         SourceMode.Folder { root } => {
             let b = folder_basename(root)
-            let s = picker_state_new("folder", if b == "" || b == "/" { "Folder" } else { b }, "Folder: $root | Type to search (Ctrl+R regex) | Enter prints file:// link | Esc quits", initial)
+            let prompt = if b == "" || b == "/" { "Folder" } else { b }
+            let hint = "Search file names, titles and text"
+            let s = picker_state_new("folder", PickerLabels { prompt, hint }, initial)
             s.folder_dir = root.clone()
             s.regex_mode = regex_mode
             (root.clone(), s)
         }
     }
-    picker_run_search(mut state)
-    picker_sync_preview(mut state)
+    if !memory.is_empty_linear() { state.hint = "In-memory index · PDFs by name only" }
+    picker_run_search(mut state, mut memory)
+    picker_sync_preview(mut state, mut memory)
     if state.folder_dir != "" && state.rows.is_empty() && state.query == "" {
-        state.hint = "No HTML/PDF/Markdown/text files in $root | Pass another folder: cautio ~/Downloads"
-        state.prev_body = "No supported documents (.html, .pdf, .md, .txt) found in:\n$root\n\nPoint cautio at any folder of saved web pages, PDFs, or notes:\n  cautio ~/Downloads\n  cautio ~/Papers\n"
+        state.hint = "No HTML/PDF/Markdown/text files in ${clean_field(root)} | Pass another folder: cautio ~/Downloads"
+        state.prev_body = "No supported documents (.html, .pdf, .md, .txt) found in:\n${clean_field(root)}\n\nPoint cautio at any folder of saved web pages, PDFs, or notes:\n  cautio ~/Downloads\n  cautio ~/Papers\n"
         state.rev += 1
     }
-    match picker_session(mut state, root) {
+    match picker_session(mut state, root, mut memory) {
         PickerOutcome.Selected { url } => std.sys.Stdio.write_out("$url\n")?,
         PickerOutcome.NotTty => std.sys.Stdio.eprintln("Interactive picker requires a terminal."),
         PickerOutcome.Cancelled => (),
@@ -625,13 +684,26 @@ priv fn picker_test_row(g: terminal.Grid, row: u64) -> str {
     std.text.Builder.finish(move out)
 }
 
+test "picker: labels, initial query and wrapped line positions stay distinct" {
+    let labels = PickerLabels { prompt: "Main\tview", hint: "Help\ntext" }
+    let s = picker_state_new("history", labels, "Café\tquery")
+    assert s.scope == "history" && s.prompt == "Main view" && s.hint == "Help text"
+    assert s.query == "Café query" && s.cur == s.query.len()
+    let body = "abcdef\nxy"
+    let lines = wrap_preview(body, 3, .Unicode)
+    assert lines.len() == 3
+    assert lines[0].first && lines[0].para == 0 && body[lines[0].start..lines[0].end] == "abc"
+    assert !lines[1].first && lines[1].para == 0 && body[lines[1].start..lines[1].end] == "def"
+    assert lines[2].first && lines[2].para == 1 && body[lines[2].start..lines[2].end] == "xy"
+}
+
 test "picker: parses tsv rows and skips error markers" {
     let rows = parse_picker_rows("!\tSEARCH ERROR\n11111111222233334444555566667777\t1700000001.0\tFirst\thttps://a.test\naaaabbbbccccddddeeeeffff00001111\t1700000002.0\tSecond\thttps://b.test\n")
     assert rows.len() == 2 && rows[0].title == "First" && rows[1].url == "https://b.test"
 }
 
 test "picker: utf8 query editing, paste sanitization, and key navigation" {
-    let s = picker_state_new("all", "ArchiveBox", "hint", "")
+    let s = picker_state_new("all", PickerLabels { prompt: "ArchiveBox", hint: "hint" }, "")
     picker_apply_results(mut s, "11111111222233334444555566667777\t100.0\tAlpha\thttps://a.test\n22222222333344445555666677778888\t200.0\tBeta\thttps://b.test\n33333333444455556666777788889999\t300.0\tGamma\thttps://c.test\n")
     let empty: [u8; 0] = []
     picker_handle_event(mut s, terminal.Event.Key { code: 'c', mods: 0, kind: terminal.KEY_PRESS }, empty, 100, 30, 10)
@@ -654,7 +726,7 @@ test "picker: utf8 query editing, paste sanitization, and key navigation" {
 }
 
 test "picker: renders cleanly across wide, stacked, and tiny grids with valid invariants" {
-    let s = picker_state_new("all", "ArchiveBox", "Type to search", "stor")
+    let s = picker_state_new("all", PickerLabels { prompt: "ArchiveBox", hint: "Type to search" }, "stor")
     picker_apply_results(mut s, "11111111222233334444555566667777\t1700000001.0\tStorage Reports 中文\thttps://example.com/stor\n22222222333344445555666677778888\t1700000002.0\tSecond Entry\thttps://example.com/two\n")
     s.prev_id = "11111111222233334444555566667777"; s.prev_q = "stor"
     s.prev_body = "Storage Reports 中文\nOriginal: https://example.com/stor\nSnapshot: 1700000001.0\nTags: metrics, data\n\nIndexed text excerpt:\nRegional storage capacity across the cluster.\n"
@@ -663,6 +735,7 @@ test "picker: renders cleanly across wide, stacked, and tiny grids with valid in
     picker_draw(mut uw.grid, mut s, uw.look)
     assert terminal.verify_invariants(uw.grid) && uw.grid.cursor_visible && uw.present(s.rev) > 0
     assert picker_test_row(uw.grid, 1).contains("ArchiveBox> stor") && picker_test_row(uw.grid, 3).contains("Indexed text")
+    assert picker_test_row(uw.grid, 27).contains("Enter print URL")
     let un = terminal.Screen.new(look, 56, 20)
     picker_draw(mut un.grid, mut s, un.look)
     assert terminal.verify_invariants(un.grid) && un.present(s.rev) > 0
@@ -672,7 +745,7 @@ test "picker: renders cleanly across wide, stacked, and tiny grids with valid in
 }
 
 test "picker: ctrl+r regex toggle, badge rendering, zero-width highlight, and invalid regex warning" {
-    let s = picker_state_new("all", "ArchiveBox", "Type to search", "stor\\w+")
+    let s = picker_state_new("all", PickerLabels { prompt: "ArchiveBox", hint: "Type to search" }, "stor\\w+")
     picker_apply_results(mut s, "11111111222233334444555566667777\t1700000001.0\tStorage Reports\thttps://example.com/stor\n")
     s.prev_id = "11111111222233334444555566667777"; s.prev_q = s.query.clone()
     s.prev_body = "Storage Reports\nOriginal: https://example.com/stor\nSnapshot: 1700000001.0\nTags: data\n\nIndexed text excerpt:\nRegional storage capacity and stored files.\n"
@@ -694,9 +767,11 @@ test "picker: ctrl+r regex toggle, badge rendering, zero-width highlight, and in
     assert terminal.verify_invariants(u.grid)
 
     // Invalid regex reports an inline warning instead of failing with a DB error.
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { DarwinAccess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let memory = Vec.new_linear<bsqlite.Database>()
+        defer close_memory(move memory)
         s.query = "(unclosed"
-        picker_run_search(mut s)
+        picker_run_search(mut s, mut memory)
         assert s.warn && s.status.contains("Invalid regex:") && s.rows.is_empty()
     }
 }

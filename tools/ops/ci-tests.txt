@@ -1,0 +1,20 @@
+ops.ARM program requires a static hard float executable with separate code and stack
+ops.CI lint binds workspace site details and exact occurrence set
+ops.CI refuses non-Blood code, keys and merge markers
+ops.CI rejects skipped, unsafe, duplicate and non-direct tests before execution
+ops.Grype requires a complete unfiltered scan and rejects unknown severities
+ops.IR literals encode both nibbles and demand exactly one target
+ops.deferred ACL errors fail success and preserve primary failures
+ops.disclosure checks require a visible control and nonempty observations
+ops.ground measurements must belong to this run and fit its wall clock
+ops.harness requires exactly the expected results from each suite
+ops.manifest pin and full readback reject malformed or substituted editions
+ops.offline inventory rejects substitutions, links, missing files and unlisted entries
+ops.ops input guard bounds bytes and verifies pins
+ops.recorded rehearsal IDs reject a changed archive even with new local checksums
+ops.recover verified blocks only and publish without clobbering
+ops.return archive enforces names, single result set, sizes and completeness
+ops.rubric requires all 31 distinct traits without warnings or failures
+ops.runtime manifest refuses duplicate, malformed and redirected records
+ops.validation time preserves the exact instant and requires an offset
+ops.whole record oracle preserves CRLF and skips partial records
