@@ -12,9 +12,11 @@ Build once from the repository root with Blood 0.0.22. Run the commands below fr
 | --- | --- |
 | `build-mac` | Build and test a hardened, locally signed CLI in `build/macos`. |
 | `cli-suite EXE` | Check indexing, refresh, archive privacy, memory-only search, helper isolation and context. |
-| `harness EXE` | Run `mac-suite`, `log-suite`, `receipt-suite`, `signer-suite`, `preflight-suite`, `routing-suite` and [`evidence-suite`](ops/checks/evidence.blood) with private temporary homes. Each also accepts `EXE` individually. |
+| `harness EXE` | Run `mac-suite`, `log-suite`, `receipt-suite`, `signer-suite`, `preflight-suite`, `routing-suite`, [`evidence-suite`](ops/checks/evidence.blood) and [`boundary-suite`](ops/checks/boundary.blood) with private temporary homes. Each also accepts `EXE` individually. |
+| `boundary-suite EXE` | Trace helper use and check signer isolation, input integrity and refusal before publication. See the [24 adaptations](../tests/HARNESS-COVERAGE.md#the-24-adaptations). |
 | `routing-suite EXE` | Exercise the [seven routing and coverage checks](../tests/HARNESS-COVERAGE.md#routing-and-coverage) with disposable collections and identities. |
-| `standalone UPSTREAM EXE` | Check the pinned upstream diagnostic files, then run the four original suite categories and local Blood source checks. Kernel criteria will fail for these application tests. |
+| `standalone UPSTREAM EXE` | Verify the pinned reference files and run all eight Cautio suites, including the [16 checkpoint controls](../tests/HARNESS-COVERAGE.md#checkpoint-controls). Works outside the checkout. |
+| `standalone-source UPSTREAM EXE` | Reproduce the previous `standalone` source comparison from the checkout. It still reports missing kernel criteria and exits nonzero. |
 | `build-runtime NEW_DIR INPUTS C2PA_TARBALL` | Build the pinned local receipt helpers. See [the build prerequisites](../tests/README.md). |
 | `stage-mac NEW_DIR CAUTIO RUNTIME POPPLER_TARBALL` | Stage the hardened CLI with private launchers and reduced PDF converter. Use absolute paths. |
 | `verify-runtime DIR` or `runtime-suite DIR` | Verify installed files or run regression tests against a private copy. |

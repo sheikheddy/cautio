@@ -24,6 +24,8 @@ The outer command checks Git paths, rejects linked inputs and disallowed source 
 
 ## Coverage
 
+Both jobs check the macOS suite sources for nonportable dependencies. The operations tests also require all eight suites and each of the 16 checkpoint results. Run the [standalone application checks](../../tests/HARNESS-COVERAGE.md#standalone-verification) separately for end-to-end execution with disposable credentials.
+
 - **Portable** verifies dependency and workflow pins, parses the workflow, checks lint and runs reviewed tests for ops and satellite ARM. A fresh copy needs `blood check` before frozen test discovery.
 - **Native** checks descriptor policy, runs workspace checks, lint and approved tests, builds the desktop, ops, benchmark, signer and launcher programs, and runs the synthetic desktop CLI suite. The signer is linked only.
 - **Benchmark** runs pure canonical-header, corpus, attention, SSH argument construction and bounded-context tests. It never opens a connection. The built benchmark must reject the stale substitute and observe the equal-size refresh on the built desktop CLI. RSS and timings are observations, with no performance threshold.

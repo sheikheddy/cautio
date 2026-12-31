@@ -16,7 +16,7 @@ Keep private keys, archive documents, search indexes, query history, file paths 
 
 - The folder index contains extracted text. Use `CAUTIO_MEMORY_ONLY=1` to skip the disk index and PDF bodies. Shell history, terminal output, swap, backups and old indexes remain separate. ArchiveBox query counts require `CAUTIO_LOG_QUERIES=1`.
 - Keep the library, caches, trusted helpers, parent directories and log checkpoints under your control. Avoid concurrent writers during verification. macOS ownership and ACL checks do not protect against another process with your privileges.
-- **Log keys are unencrypted by default.** Set `CAUTIO_LOG_PASSPHRASE_FILE` before creating a key. Protect the certificate and an independent copy of the last trusted HEAD. A valid local log cannot establish when the source was captured. See [key protection](docs/guide.md#protect-the-key-and-checkpoint).
+- **Key creation requires `CAUTIO_LOG_PASSPHRASE_FILE` by default.** The explicit `--init-log` option `--unencrypted-key` stores a plaintext private key. Existing keys retain their original protection. Protect the certificate and an independent copy of the last trusted HEAD. A valid local log cannot establish when the source was captured. See [key protection](docs/guide.md#protect-the-key-and-checkpoint).
 - The direct Blood build lacks macOS Hardened Runtime. The [hardened build](tools/README.md) uses an ad hoc signature. It supplies neither publisher identity nor notarization. Review helper paths and packages separately.
 
 ## Release limits

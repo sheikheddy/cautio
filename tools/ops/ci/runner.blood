@@ -115,6 +115,8 @@ priv fn suite(tmp:str,name:str) needs { std.sys.Process,std.sys.Fs,std.sys.Stdio
     }
     let workflow=read(".github/workflows/ci.yml")?
     need((try yaml.parse(workflow)).is_ok(),"workflow YAML")?
+    suite_portability()?
+    emit("PASS suite source portability")?
     if name=="portable" {
         // A source-only snapshot has no accepted head for frozen test discovery.
         for dir in ["tools/ops","satellite/arm"] {

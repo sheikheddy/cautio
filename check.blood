@@ -219,8 +219,26 @@ priv fn check_request(args: [str]) -> (bool, Option<LogAction>, u64) fails { std
     (print, move action, at)
 }
 
-priv fn check_command(args: [str]) needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+priv fn check_options(raw: [str]) -> (Vec<str>, bool) fails { std.sys.IoError } {
+    let args = Vec.new<str>()
+    let plain = false
+    for arg in raw {
+        if arg == "--unencrypted-key" {
+            if plain { fail check_error("duplicate --unencrypted-key") }
+            plain = true
+        } else { args.push(arg.clone()) }
+    }
+    if plain && (args.len() < 2 || args[1] != "--init-log") {
+        fail check_error("--unencrypted-key is only valid with --init-log")
+    }
+    (move args, plain)
+}
+
+priv fn check_command(raw: [str]) needs { CmsLoader, CmsApi, std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
+    let (options, plain) = check_options(raw)?
+    let args = options.view_of()
     let (print, action, at) = check_request(args)?
+    if action is .Some(.Receipt { development: false, .. }) { require_issuer_channel()? }
     if action.is_some() && !(action is .Some(.Init)) {
         if !(std.sys.Fs.stat(args[2])?.kind is .Dir) {
             fail check_error("expected a signed log directory, unsigned baselines are not accepted")
@@ -245,12 +263,16 @@ priv fn check_command(args: [str]) needs { std.os.Libc, std.sys.Fs, DarwinAccess
     published_index(index)?
     if std.sys.Fs.stat(index)? != st { fail check_error("index changed during check") }
     if action is .Some(mode) {
-        let status = signed_log(root, args[2], mode, output)?
+        let status = signed_log(root, args[2], mode, output, plain)?
         std.sys.Stdio.write_out(status)?
     } else { std.sys.Stdio.write_out(output)? }
 }
 
 test "cautio check: each operation has one argument shape and no empty operands" {
+    let (init, plain) = check_options(["check", "--init-log", "log", "--unencrypted-key", "collection"])?
+    assert plain && init.len() == 4 && init[3] == "collection"
+    assert (try check_options(["check", "--verify-data", "log", "--unencrypted-key"])).is_err()
+    assert (try check_options(["check", "--unencrypted-key", "--init-log", "--unencrypted-key", "log"])).is_err()
     for flag in ["", "--print-manifest", "--init-log", "--append", "--append-reviewed", "--preflight", "--verify-data", "--receipt", "--test-receipt"] {
         let args: Vec<str> = ["check"]
         if flag != "" { args.push(flag.clone()) }

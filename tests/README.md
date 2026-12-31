@@ -9,7 +9,9 @@ Run from the repository root on an ACL-capable local volume with Xcode command l
     build/ops build-mac
     build/ops harness ./build/macos/cautio
 
-The harness runs seven suites in separate homes. See the [control mapping and expected results](HARNESS-COVERAGE.md#application-controls). The optional `standalone` diagnostic also looks for kernel-specific terms in source code. It is unsuitable as an application acceptance test.
+The harness runs eight suites in separate homes. See the [control mapping and expected results](HARNESS-COVERAGE.md#application-controls). With a pinned reference checkout, [standalone](HARNESS-COVERAGE.md#standalone-verification) runs the same suites from an empty directory. Use `standalone-source` to reproduce the historical kernel source comparison.
+
+Run `build/ops boundary-suite ./build/macos/cautio` to check helper calls, scratch files, issuer requests, profile separation and changes during verification. This suite requires the macOS `script` command for terminal refusal tests. It uses disposable profiles. See the [24 adaptations](HARNESS-COVERAGE.md#the-24-adaptations) for the scope of these checks.
 
 ## Receipt tests
 
@@ -51,6 +53,10 @@ To also exercise rejection of a test certificate with actual program roots, supp
 | `--test-receipt` | No CAUTIO_TEST_RECEIPT_DIR | Public ES256 test credential with precisely the untrusted credential failure |
 | `--test-receipt` | CAUTIO_TEST_RECEIPT_DIR | ES384 test issuer trusted under the configured test roots |
 | `--receipt` | CAUTIO_RECEIPT_DIR | ES384 signer with CN Cautio trusted under the pinned program roots |
+
+The production CLI requires terminal input and rejects recognized automated sessions. The signer still receives its input over a pipe. The macOS adapter accepts only canonical decimal reservations of 128 through 131072 bytes for ES384. It checks the profile and staged certificate chains again after approval and before releasing a signature. Tests exercise approval results and file replacement with synthetic inputs. They never open the device approval prompt.
+
+Keep test and production directories disjoint and use separate credentials. When both are configured, test issuance compares the decoded first certificate in each chain. Test issuance also refuses the exact pinned production roots file.
 
 For either external mode set the corresponding variable to an absolute, private (0700) directory outside the archive, log and local trust directories. Use a printable ASCII path without spaces. Its contents must include all three files below.
 

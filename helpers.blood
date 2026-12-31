@@ -4,8 +4,20 @@ namespace cautio
 // settings to a helper. Explicit overrides pin a specific local installation.
 priv const HELPER_PATH: str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 
-priv fn helper_command(name: str, variable: str) -> std.sys.Command
+// Each supported helper has one override, executable and capture bound.
+@derive(Copy)
+priv enum HelperKind { Pdf, OpenSSL, Receipt }
+priv fn helper_rule(kind: HelperKind) -> (str, str, u64) {
+    match kind {
+        .Pdf => ("pdftotext", "CAUTIO_PDFTOTEXT", 8388608),
+        .OpenSSL => ("openssl", "CAUTIO_OPENSSL", 1048576),
+        .Receipt => ("c2patool", "CAUTIO_C2PATOOL", 4194304),
+    }
+}
+priv struct Helper { kind: HelperKind, source: str, program: str, stamp: std.sys.Stat }
+priv fn resolve_helper(kind: HelperKind) -> Helper
     needs { std.sys.Fs, DarwinAccess, std.sys.Env } fails { std.sys.IoError } {
+    let (name, variable, _) = helper_rule(kind)
     let path = std.sys.Env.var(variable).unwrap_or("")
     if path == "" {
         for dir in HELPER_PATH.split(":") {
@@ -15,20 +27,57 @@ priv fn helper_command(name: str, variable: str) -> std.sys.Command
     if !path.starts_with("/") || path != clean_field(path) { fail check_error("expected an absolute path for $name") }
     let program = std.sys.Fs.resolve(path)?
     let st = trusted_file(program)?
-    if (st.mode & 73u16) == 0 {
-        fail check_error("expected a protected executable for $name")
+    if (st.mode & 73u16) == 0 || (st.mode & 3072u16) != 0 {
+        fail check_error("expected a protected executable without set-ID bits for $name")
     }
-    let cmd = std.sys.command(program)
-    cmd.env = .Some(["PATH=$HELPER_PATH"])
-    cmd.timeout_ns = 30000000000u64
-    cmd
+    Helper { kind, source: move path, program: move program, stamp: st }
 }
 
-priv fn helper_output(cmd: std.sys.Command, limit: u64, operation: str) -> str
-    needs { std.sys.Process } fails { std.sys.IoError } {
-    let result = std.sys.run_bytes(cmd, limit)?
-    if !(result.status is .Code { code: 0 }) || result.timed_out || result.truncated {
-        fail check_error("$operation failed")
+priv fn check_helper(tool: Helper) needs { std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
+    if std.sys.Fs.resolve(tool.source)? != tool.program || trusted_file(tool.program)? != tool.stamp {
+        let (name, _, _) = helper_rule(tool.kind)
+        fail check_error("$name changed during the operation")
     }
+}
+
+// Never echo child output on failure. It can contain private paths or input.
+priv fn helper_text(move result: std.sys.BytesOutput, operation: str) -> str fails { std.sys.IoError } {
+    if result.spawn.is_some() { fail check_error("$operation could not start") }
+    if result.timed_out { fail check_error("$operation timed out") }
+    if result.truncated { fail check_error("$operation exceeded its output limit") }
+    if !(result.status is .Code { code: 0 }) { fail check_error("$operation failed") }
     try { std.text.from_utf8(result.stdout)? } catch { _ => fail check_error("invalid output from $operation") }
+}
+
+priv fn helper_output(tool: Helper, cwd: str, move args: Vec<str>, operation: str) -> str
+    needs { std.sys.Fs, DarwinAccess, std.sys.Process } fails { std.sys.IoError } {
+    let (_, _, limit) = helper_rule(tool.kind)
+    let cmd = std.sys.command(tool.program)
+    cmd.env = .Some(if cwd == "" { ["PATH=$HELPER_PATH"] } else { ["HOME=$cwd", "PATH=$HELPER_PATH"] })
+    if cwd != "" { cmd.cwd = cwd.clone() }
+    cmd.args = move args
+    cmd.timeout_ns = 30000000000u64
+    check_helper(tool)?
+    let result = std.sys.run_bytes(cmd, limit)?
+    check_helper(tool)?
+    helper_text(move result, operation)?
+}
+
+test "helpers bind each override and bound to its program and reject bad results" {
+    assert helper_rule(.Pdf) == ("pdftotext", "CAUTIO_PDFTOTEXT", 8388608u64)
+    assert helper_rule(.OpenSSL) == ("openssl", "CAUTIO_OPENSSL", 1048576u64)
+    assert helper_rule(.Receipt) == ("c2patool", "CAUTIO_C2PATOOL", 4194304u64)
+    for i in 0..6 {
+        let result = std.sys.BytesOutput {
+            status: .Code { code: if i == 1 { 1u8 } else { 0u8 } },
+            stdout: if i == 2 { [255u8] } else { std.bytes.of_str("sample") },
+            stderr: std.bytes.of_str("private diagnostic"), timed_out: i == 3, truncated: i == 4,
+            spawn: if i == 5 { .Some(check_error("private path")) } else { .None },
+        }
+        let expected: Vec<str> = ["", "failed", "invalid output", "timed out", "output limit", "could not start"]
+        match try helper_text(move result, "fixture") {
+            .Ok(text) => { assert i == 0 && text == "sample" },
+            .Err(e) => { assert i != 0 && e.path.contains(expected[i]) && !e.path.contains("private") },
+        }
+    }
 }

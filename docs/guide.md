@@ -37,7 +37,9 @@ The [OPS-SAT PRETTY experiment](../satellite/README.md) uses the same line selec
 
 Cautio searches for helpers in `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin` and `/bin`, in that order. To use another installation, set `CAUTIO_PDFTOTEXT`, `CAUTIO_OPENSSL` or `CAUTIO_C2PATOOL` to the absolute path of the trusted executable. Keep these paths and their parent directories under trusted control.
 
-On macOS, helpers, log checkpoints, pinned certificates and receipt certificate files must belong to the current user or root. Cautio permits read and execute access to these files and rejects group or world write permissions and ACL grants that allow changes. The private signing key and receipt signer have stricter rules. If a PDF converter fails these checks, Cautio skips PDF body extraction. A rejected signing or verification helper stops the operation.
+Mac builds with Hardened Runtime or library validation use the OpenSSL command for log replay. Development builds can use the selected installation’s local libcrypto. Cautio chooses the verifier before checking any entries. A verification failure stops replay.
+
+On macOS, helpers, log checkpoints, pinned certificates and receipt certificate files must belong to the current user or root. Cautio permits read and execute access to these files and rejects group or world write permissions and ACL grants that allow changes. Helper executables must have no set-user-ID or set-group-ID bits. Cautio checks the resolved path and file metadata before and after a helper call and limits the output it accepts. The private signing key and receipt signer have stricter rules. If a PDF converter fails these checks, Cautio skips PDF body extraction. A rejected signing or verification helper stops the operation.
 
 ## Index and privacy
 
@@ -68,7 +70,7 @@ Treat the index as private browsing data. Keep captures, index files, logs, the 
 
 `./cautio check ~/Papers` checks the existing index without refreshing it. It runs bsqlite's `PRAGMA integrity_check`, compares the source inventory and timestamps, and checks each indexed page's document or snapshot ID. Empty extractions may have no page. Check one root at a time, including Recovery and History.
 
-Signed checks and their tests require OpenSSL 3 or later. Start with a known-good, idle collection and a new log directory outside it. For an encrypted signing key, set `CAUTIO_LOG_PASSPHRASE_FILE` before initialization as described below. Run the first command once, then use the second for routine verification.
+Signed checks and their tests require OpenSSL 3 or later. Start with a known-good, idle collection and a new log directory outside it. Set [the passphrase file](#protect-the-key-and-checkpoint) before initialization. Run the first command once, then use the second for routine verification.
 
     ./cautio check --init-log ~/papers-log ~/Papers
     ./cautio check --verify-data ~/papers-log ~/Papers
@@ -106,15 +108,19 @@ This optional check applies only to appends. Cautio recomputes the proposal from
 
 Initialization prints a trust directory under `~/.cautio-trust/` (override its parent with `CAUTIO_TRUST_DIR`). Keep it private and separate from the archive and log. Back up the self-signed certificate `signer.pem`, the latest `HEAD`, and the owner-only `key.pem`. Verification needs only the certificate and checkpoint. Keep the key offline between appends and restore it with mode 0600 for signing. The certificate expires after ten years. The log is bound to the collection's resolved absolute path.
 
-**An unset `CAUTIO_LOG_PASSPHRASE_FILE` creates an unencrypted log key.** For a new encrypted key, point that variable at a separate protected file when running both `--init-log` and `--append`. Use an absolute path, a private directory (0700), a single-link file (0600) and one high-entropy line of 16 to 512 bytes with an optional final LF. Keep it outside the collection, trust and log trees. For example, with a secret already provisioned on a separate encrypted volume, run the following before the first signature.
+**Key creation requires a passphrase file by default.** Set `CAUTIO_LOG_PASSPHRASE_FILE` for `--init-log`, `--append` and `--append-reviewed` with encrypted keys. Use an absolute path, a private directory (0700), a single-link file (0600) and one high-entropy line of 16 to 512 bytes with an optional final LF. Keep it outside the collection, trust and log trees. For example, with a secret already provisioned on a separate encrypted volume, run the following before the first signature.
 
     export CAUTIO_LOG_PASSPHRASE_FILE=/Volumes/Secrets/cautio/.cautio-passphrase
+
+To deliberately create a plaintext key, leave the variable unset and pass `--unencrypted-key` with `--init-log`. Anyone who copies that file can sign new entries. The flag is rejected for other operations and cannot be combined with a passphrase file.
 
 OpenSSL receives a file reference. Verification and receipts need no passphrase. Setting the variable for a legacy unencrypted key stops signing. It never converts or rotates existing keys. Losing the key or its passphrase prevents further appends.
 
 Save the printed HEAD fingerprint independently after every append. To detect rollback of both the log and its local checkpoint, supply that saved value when checking or appending.
 
     CAUTIO_EXPECT_HEAD="$saved_fingerprint" ./cautio check --verify-data ~/papers-log ~/Papers
+
+When macOS permits library loading, Cautio can use the selected OpenSSL 3 or 4 installation’s protected libcrypto for replay. It checks every signature and the full hash chain in memory, one entry at a time. Hardened Runtime builds, library validation, custom command wrappers and installations without that library retain per-entry OpenSSL CLI verification. A failed library or signature check stops replay.
 
 New logs use ECDSA P-384 (`secp384r1`) with SHA-384 for the self-signed certificate and each [CMS SignedData](https://www.rfc-editor.org/rfc/rfc5652#section-5) entry. Cautio signs with [OpenSSL's CAdES options](https://docs.openssl.org/3.5/man1/openssl-cms/). Existing P-256 logs retain their original keys and remain verifiable. New signatures use SHA-384. File hashes, chain links and HEAD fingerprints remain SHA-256 for compatibility.
 
@@ -132,7 +138,9 @@ Choose a new output path outside the collection, log and trust directories. The 
 
 Cautio checks the signed SVG again before writing it and prints the SDK's crJSON report to stdout. The default development command expects `signingCredential.untrusted`. It rejects additional failures, a missing signature check or a missing asset hash match.
 
-The separate `check --receipt LOG OUT.svg [DIR]` path requires an authorized ES384 signer, a pinned C2PA trust snapshot and a trusted result with no failures. It cannot fall back to development signing. The archive's P-384 log key is never used for receipts. See [signer setup and evaluation](../tests/README.md) for the current limitations and tests.
+Run `check --receipt LOG OUT.svg [DIR]` from an interactive terminal. Cautio refuses redirected input and recognized automated sessions. It checks `CI`, `GITHUB_ACTIONS`, `CODEX_THREAD_ID`, `CLAUDECODE` and `CURSOR_AGENT`. Empty values, `0` and `false` are inactive. These checks help avoid accidental requests. Authorization still requires an approved ES384 signer, a pinned C2PA trust snapshot and a trusted result with no failures. The archive's P-384 log key is never used for receipts.
+
+Use `--test-receipt` for automation with disposable credentials. Keep test and production signer directories and leaf certificates separate. Cautio rechecks the external signer, certificate chain, trust roots, verification settings and trusted checkpoint before publishing. See [signer setup and evaluation](../tests/README.md#es384-signing-boundary) for limitations.
 
 ## Local bsqlite changes
 

@@ -366,15 +366,17 @@ priv fn strip_regex_flags(args: [str]) -> (bool, Vec<str>) {
 }
 
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, bsqlite.Error } {
-    provide { DarwinAccess, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
-        try { run_cli()? } catch {
-            std.sys.IoError { kind, path } => fail std.sys.io(kind, clean_field(path)),
-            e => fail e,
+    provide { std.Unsafe } {
+        provide { CmsLoader, CmsApi, DarwinAccess, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+            try { run_cli()? } catch {
+                std.sys.IoError { kind, path } => fail std.sys.io(kind, clean_field(path)),
+                e => fail e,
+            }
         }
     }
 }
 
-priv fn run_cli() needs { terminal.HostSys, std.os.ExitCleanup, std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock }
+priv fn run_cli() needs { CmsLoader, CmsApi, terminal.HostSys, std.os.ExitCleanup, std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock }
     fails { std.sys.IoError, bsqlite.Error } {
     let raw_args = std.os.args()
     if !raw_args.is_empty() && raw_args[0] == "context" {
@@ -408,7 +410,8 @@ cautio check --print-manifest [DIR]  Print unsigned hashes and private file path
 
 Archive checks do not validate Content Credentials in source files.
 cautio check --receipt LOG OUT.svg [DIR]
-    Requires a separate ES384 signer in CAUTIO_RECEIPT_DIR and C2PA trust.
+    Requires terminal input outside automation, a separate ES384 signer in
+    CAUTIO_RECEIPT_DIR and C2PA trust. Test and production identities must differ.
 cautio check --test-receipt LOG OUT.svg [DIR]
     Create a development SVG after verification and print its C2PA crJSON report.
     Uses the public test key unless CAUTIO_TEST_RECEIPT_DIR specifies a test signer.
@@ -420,7 +423,8 @@ For filtered output, use cautio search-history QUERY or cautio search-recovery Q
 Use -r / --regex, /pattern/ or /pattern/i, or press Ctrl+R in the picker.
 CAUTIO_DIR or ARCHIVEBOX_DIR selects a library. CAUTIO_LOG_QUERIES=1 enables local query counting.
 CAUTIO_MEMORY_ONLY=1 keeps a folder index in memory and skips PDF bodies.
-CAUTIO_LOG_PASSPHRASE_FILE selects a private file for encrypted log keys.
+Set CAUTIO_LOG_PASSPHRASE_FILE for key creation and signing with encrypted keys.
+Only --init-log accepts --unencrypted-key to explicitly create a plaintext key.
 "#)?
     } else if cmd == "stats" {
         if memory_only()? { fail require_folder() }

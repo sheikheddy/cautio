@@ -31,13 +31,9 @@ priv fn receipt_svg(head: LogHead, mode: ReceiptMode) -> str {
         .replace("Anyone can sign a test receipt.", "Source authorship is outside this check.")
 }
 
-priv fn receipt_tool(tmp: str, move args: Vec<str>) -> str
-    needs { std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let cmd = helper_command("c2patool", "CAUTIO_C2PATOOL")?
-    cmd.env = .Some(["HOME=$tmp", "PATH=$HELPER_PATH"])
-    cmd.cwd = tmp.clone()
-    cmd.args = move args
-    helper_output(cmd, 4194304, "receipt signing or validation (requires c2patool 0.29.1)")?
+priv fn receipt_tool(tool: Helper, tmp: str, move args: Vec<str>) -> str
+    needs { std.sys.Fs, DarwinAccess, std.sys.Process } fails { std.sys.IoError } {
+    helper_output(tool, tmp, move args, "receipt signing or validation (requires c2patool 0.29.1)")?
 }
 
 // Pinned c2patool encodes the SHA-256 fields as CBOR diagnostic strings.
@@ -148,9 +144,70 @@ priv fn receipt_report(text: str, mode: ReceiptMode) -> bool fails { std.json.Ba
         ok.contains(action_ref) && ok.contains(data_ref) && ok.contains("assertion.dataHash.match")
 }
 
+// This gate runs on the requesting CLI. The signer itself must read a pipe.
+priv fn issuer_channel(terminal: bool, automated: bool) fails { std.sys.IoError } {
+    if automated { fail check_error("production receipts are disabled in an automated session") }
+    if !terminal { fail check_error("production receipts require terminal input") }
+}
+priv fn require_issuer_channel() needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Env.var("CAUTIO_RECEIPT_DIR").is_none() {
+        fail check_error("set CAUTIO_RECEIPT_DIR to a protected ES384 signer directory")
+    }
+    let automated = false
+    for key in ["CI", "GITHUB_ACTIONS", "CODEX_THREAD_ID", "CLAUDECODE", "CURSOR_AGENT"] {
+        if std.sys.Env.var(key) is .Some(value) && value != "" && value != "0" && value.lower() != "false" {
+            automated = true
+        }
+    }
+    issuer_channel(std.sys.Stdio.is_tty(0), automated)?
+}
+
+@derive(std.Eq)
+priv struct SignerProfile {
+    base: str, signer: str, stamp: std.sys.Stat, chain: str, leaf: str, anchors: str,
+}
+
+// Compare the decoded first certificate independently of line wrapping and
+// intermediate certificates. The SDK still decides actual certificate trust.
+priv fn certificate_leaf(chain: str) -> str fails { std.sys.IoError } {
+    let inside = false
+    let leaf = ""
+    let body = ""
+    for line in chain.lines() {
+        let row = line.trim()
+        if !inside {
+            if row == "" { continue }
+            if row != "-----BEGIN CERTIFICATE-----" { fail check_error("unexpected certificate chain data") }
+            inside = true
+        } else if row == "-----END CERTIFICATE-----" {
+            let .Ok(decoded) = (try std.enc.base64_decode_vec(body, .Standard)) else { fail check_error("invalid certificate encoding") }
+            if decoded.is_empty() || std.enc.base64_str(decoded.view_of(), .Standard) != body { fail check_error("invalid certificate encoding") }
+            if leaf == "" { leaf = log_hash(decoded.view_of()) }
+            body = ""
+            inside = false
+        } else { body.push(row) }
+    }
+    if inside || leaf == "" { fail check_error("incomplete certificate chain") }
+    leaf
+}
+
+priv fn distinct_test_profile(profile: SignerProfile)
+    needs { std.sys.Fs, DarwinAccess, std.sys.Env } fails { std.sys.IoError } {
+    let .Some(location) = std.sys.Env.var("CAUTIO_RECEIPT_DIR") else { return }
+    if !location.starts_with("/") { fail check_error("expected an absolute production signer directory") }
+    let base = std.sys.Fs.resolve(location)?
+    if overlapping_dirs(profile.base, base) || std.sys.Fs.stat(base)? == std.sys.Fs.stat(profile.base)? {
+        fail check_error("test and production signer directories must be separate")
+    }
+    let _ = trusted_file("$base/chain.pem")?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$base/chain.pem", 65536)?
+    let .Ok(chain) = (try raw.to_str()) else { fail check_error("invalid production certificate chain") }
+    if certificate_leaf(chain)? == profile.leaf { fail check_error("test and production signer certificates must be separate") }
+}
+
 // Read only public material. The signer receives the COSE signing input on
 // stdin, and must perform the ES384 operation outside the receipt generator.
-priv fn receipt_profile(base: str, mode: ReceiptMode, tmp: str) -> (str, str)
+priv fn receipt_profile(base: str, mode: ReceiptMode) -> SignerProfile
     needs { std.sys.Fs, DarwinAccess } fails { std.sys.IoError } {
     private_dir(base)?
     // c2patool splits --signer-path on whitespace. Restrict to an unambiguous path.
@@ -171,13 +228,29 @@ priv fn receipt_profile(base: str, mode: ReceiptMode, tmp: str) -> (str, str)
     let .Ok(anchors) = (try roots.to_str()) else { fail check_error("invalid trust list") }
     if !chain.starts_with("-----BEGIN CERTIFICATE-----") || !anchors.contains("-----BEGIN CERTIFICATE-----") ||
        chain.contains("PRIVATE KEY") || anchors.contains("PRIVATE KEY") { fail check_error("expected public PEM certificates only") }
+    let leaf = certificate_leaf(chain)?
     // C2PA-TRUST-LIST.pem at c2pa-org/conformance-public 66084773.
     // An operator-supplied or SDK test CA must never authorize --receipt.
-    if mode is .Issuer && log_hash(anchors) != "95df1be27ad4a45f498855baadd2050de1e3e0aa04ed2a23fc3ff79c60fa4ca3" {
+    let official = log_hash(anchors) == "95df1be27ad4a45f498855baadd2050de1e3e0aa04ed2a23fc3ff79c60fa4ca3"
+    if mode is .Issuer && !official {
         fail check_error("unrecognized C2PA trust snapshot, check the release pin")
     }
-    std.sys.Fs.write_atomic("$tmp/chain.pem", chain)?
-    (signer, anchors)
+    if mode is .IssuerTest && official { fail check_error("production roots cannot be used for test receipts") }
+    SignerProfile { base: base.clone(), signer, stamp: st, chain, leaf, anchors }
+}
+
+priv fn staged_input(path: str, expected: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, expected.len())?
+    if !std.bytes.eq(bytes.view_of(), expected) { fail check_error("staged receipt input changed") }
+}
+
+priv fn recheck_profile(profile: Option<SignerProfile>, mode: ReceiptMode, tmp: str)
+    needs { std.sys.Fs, DarwinAccess, std.sys.Env } fails { std.sys.IoError } {
+    if profile is .Some(saved) {
+        if receipt_profile(saved.base, mode)? != saved { fail check_error("signer profile changed during issuance") }
+        if mode is .IssuerTest { distinct_test_profile(saved)? }
+        staged_input("$tmp/chain.pem", saved.chain)?
+    }
 }
 
 // Only the SDK's namespace and one base64 manifest may precede the drawing.
@@ -230,7 +303,7 @@ priv fn receipt_destination(paths: ReceiptPaths) -> str needs { std.sys.Fs } fai
     dest
 }
 
-priv fn write_receipt(head: LogHead, paths: ReceiptPaths, tmp: str, development: bool) -> str
+priv fn write_receipt(head: LogHead, history: LogPaths, paths: ReceiptPaths, tmp: str, development: bool) -> str
     needs { std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let dest = receipt_destination(paths)?
     let dir = if development { std.sys.Env.var("CAUTIO_TEST_RECEIPT_DIR") } else { std.sys.Env.var("CAUTIO_RECEIPT_DIR") }
@@ -256,6 +329,7 @@ priv fn write_receipt(head: LogHead, paths: ReceiptPaths, tmp: str, development:
     let trust_json = ""
     let title = receipt_title(mode)
     let signing = ""
+    let profile: Option<SignerProfile> = .None
     if dir is .Some(location) {
         if !location.starts_with("/") { fail check_error("receipt signing requires an absolute signer directory") }
         let base = std.sys.Fs.resolve(location)?
@@ -263,23 +337,35 @@ priv fn write_receipt(head: LogHead, paths: ReceiptPaths, tmp: str, development:
            overlapping_dirs(paths.log, base) || overlapping_dirs(paths.trust, base) {
             fail check_error("keep the signer separate from the collection, log, local trust and receipts")
         }
-        let (signer, anchors) = receipt_profile(base, mode, tmp)?
+        let identity = receipt_profile(base, mode)?
+        if mode is .IssuerTest { distinct_test_profile(identity)? }
+        std.sys.Fs.write_atomic("$tmp/chain.pem", identity.chain)?
         let config = r#""trust":{"anchors":[{"trust_kind":"manifest","trust_anchors":ROOTS}]},"#
-        trust_json = config.replace("ROOTS", std.json.encode(anchors))
+        trust_json = config.replace("ROOTS", std.json.encode(identity.anchors))
         signing = r#""sign_cert":"chain.pem","alg":"es384","#
         args.push("--signer-path")
-        args.push(signer)
+        args.push(identity.signer.clone())
+        profile = .Some(move identity)
     }
-    std.sys.Fs.write_atomic("$tmp/offline.json", settings.replace("TRUST", trust_json))?
-    std.sys.Fs.write_atomic("$tmp/claim.json", manifest.replace("TITLE", std.json.encode(title)).replace("SIGNER", signing))?
+    let config = settings.replace("TRUST", trust_json)
+    let claim = manifest.replace("TITLE", std.json.encode(title)).replace("SIGNER", signing)
+    std.sys.Fs.write_atomic("$tmp/offline.json", config)?
+    std.sys.Fs.write_atomic("$tmp/claim.json", claim)?
     let svg = receipt_svg(head, mode)
     std.sys.Fs.write_atomic("$tmp/receipt.svg", svg)?
-    let _ = receipt_tool(tmp, move args)?
+    let tool = resolve_helper(.Receipt)?
+    let pinned = std.sys.Fs.read_regular_bounded_nofollow("$tmp/pinned.pem", 16384)?
+    check_anchors(history, head, pinned.view_of())?
+    let _ = receipt_tool(tool, tmp, move args)?
+    staged_input("$tmp/offline.json", config)?
+    staged_input("$tmp/claim.json", claim)?
+    staged_input("$tmp/receipt.svg", svg)?
+    recheck_profile(profile, mode, tmp)?
     let bytes = std.sys.Fs.read_regular_bounded_nofollow("$tmp/signed.svg", 262144)?
     // The SDK adds namespace and manifest metadata before the drawing.
     let .Ok(signed) = (try bytes.to_str()) else { fail check_error("invalid receipt encoding") }
     if !receipt_drawing(svg, signed) { fail check_error("receipt drawing changed during signing") }
-    let report = receipt_tool(tmp, ["--settings", "offline.json", "signed.svg", "--crjson"])?
+    let report = receipt_tool(tool, tmp, ["--settings", "offline.json", "signed.svg", "--crjson"])?
     if !((try receipt_report(report, mode)).ok() ?? false) ||
        !((try receipt_coverage(report, signed)).ok() ?? false) ||
        !std.bytes.eq(bytes.view_of(), std.sys.Fs.read_regular_bounded_nofollow("$tmp/signed.svg", 262144)?.view_of()) {
@@ -287,6 +373,9 @@ priv fn write_receipt(head: LogHead, paths: ReceiptPaths, tmp: str, development:
     }
     let .Ok(parent) = (try std.path.parent(dest)) else { fail check_error("invalid output directory") }
     let .Ok(name) = (try std.path.file_name(dest)) else { fail check_error("invalid output name") }
+    staged_input("$tmp/offline.json", config)?
+    recheck_profile(profile, mode, tmp)?
+    check_anchors(history, head, pinned.view_of())?
     log_create(parent, name, bytes.view_of())?
     report
 }
@@ -365,4 +454,23 @@ test "receipt: distinct test and issuer labels and directory boundaries" {
     assert log_contains("/review/data", "/review/data/checkpoint.svg")
     assert !log_contains("/review/data", "/review/data-other/checkpoint.svg")
     assert log_contains("/", "/review/checkpoint.svg")
+}
+
+test "receipt: issuer channel requires an interactive nonautomated request" {
+    issuer_channel(true, false)?
+    assert (try issuer_channel(false, false)).is_err()
+    assert (try issuer_channel(true, true)).is_err()
+    assert (try issuer_channel(false, true)).is_err()
+}
+
+test "receipt: certificate identity survives rewrapping and requires complete framing" {
+    let cert = "-----BEGIN CERTIFICATE-----\nYWJjZA==\n-----END CERTIFICATE-----\n"
+    let second = cert.replace("YWJjZA==", "YQ==")
+    assert certificate_leaf(cert)? == certificate_leaf(cert.replace("YWJjZA==", "YWJj\r\nZA=="))?
+    assert certificate_leaf("$cert$second")? == certificate_leaf(cert)?
+    assert certificate_leaf(second)? != certificate_leaf(cert)?
+    for bad in ["", "$cert$cert extra", cert.replace("YWJjZA==", "YR=="), cert.replace("YWJjZA==", ""),
+                cert.replace("END", "BEGIN"), "$cert-----BEGIN CERTIFICATE-----\n", "data\n$cert"] {
+        assert (try certificate_leaf(bad)).is_err()
+    }
 }

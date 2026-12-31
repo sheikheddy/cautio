@@ -24,6 +24,7 @@ bsqlite.fts5: switching tables and reading from a write preserve posting order
 bsqlite.fts5: trigger WHEN EXISTS and DELETE FROM fts WHERE rowid = (SELECT ...) with NEW/OLD
 bsqlite.fts5: trigram overlaps, Unicode, unindexed IDs and deletion
 bsqlite.fts_guard_missing skips out-of-bounds table ids
+cautio.CMS replay selects the command before verification under library validation
 cautio.Darwin ACL read grants exclude writes and unknown bits
 cautio.HTML text and whitespace
 cautio.PRETTY: recover an event without an index
@@ -48,6 +49,7 @@ cautio.cautio: titles precede leading labels, including stacked history and pape
 cautio.context: latest hit ends the reply and only whole preceding lines fit
 cautio.directory budget counts ignored entries and cumulative paths
 cautio.folder scan: sibling depths stay independent and hidden entries are ignored
+cautio.helpers bind each override and bound to its program and reject bad results
 cautio.picker: ctrl+r regex toggle, badge rendering, zero-width highlight, and invalid regex warning
 cautio.picker: labels, initial query and wrapped line positions stay distinct
 cautio.picker: parses tsv rows and skips error markers
@@ -57,7 +59,9 @@ cautio.prefilter: keep first occurrence of each usable arm and reject partial co
 cautio.receipt model measures the manifest exclusion and checks every covered byte
 cautio.receipt model requires both created assertions and the referenced data binding
 cautio.receipt model verifies all 1560 success orders and rejects malformed reports
+cautio.receipt: certificate identity survives rewrapping and requires complete framing
 cautio.receipt: distinct test and issuer labels and directory boundaries
+cautio.receipt: issuer channel requires an interactive nonautomated request
 cautio.receipt: limits visible data to the checkpoint and labels the public key
 cautio.receipt: reject protected directories and an existing output before signing
 cautio.receipt: reject unexpected markup even before an unchanged drawing

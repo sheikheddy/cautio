@@ -89,7 +89,9 @@ priv fn receipt_checks(tmp:str,exe:str,issuer:bool,official:str) needs { std.sys
         issuer_fixture(profile,executable("CAUTIO_OPENSSL","openssl")?)?
         c.env.insert("CAUTIO_TEST_RECEIPT_DIR",profile.clone())
         c.env.insert("CAUTIO_RECEIPT_DIR",profile.clone())
-        refuse(c,real.clone())?
+        expect_refusal(c,real.clone(),"production receipts require terminal input")?
+        expect_refusal(c,issue(c,target),"signer directories must be separate")?
+        let _=c.env.remove("CAUTIO_RECEIPT_DIR")
         for name in ["sign","chain.pem","roots.pem"] {
             acl("$profile/$name","allow write")?
             defer clear_acl("$profile/$name")?
@@ -121,7 +123,18 @@ priv fn receipt_checks(tmp:str,exe:str,issuer:bool,official:str) needs { std.sys
         perms("$profile/sign","722")?
         refuse(c,issue(c,denied))?
         perms("$profile/sign","700")?
-        if official!="" { put("$profile/roots.pem",read(official)?)?; refuse(c,real.clone())? }
+        if official!="" {
+            let roots=read("$profile/roots.pem")?
+            let calls=read("$profile/calls")?
+            put("$profile/roots.pem",read(official)?)?
+            expect_refusal(c,issue(c,denied),"production roots cannot be used for test receipts")?
+            need(read("$profile/calls")?==calls && !exists(denied)?,"test signer used the production roots")?
+            c.env.insert("CAUTIO_RECEIPT_DIR",profile.clone())
+            terminal_refusal(c,real,"receipt")?
+            need(read("$profile/calls")?=="${calls}called\n" && !exists(denied)?,"official-root check did not reach the test signer")?
+            let _=c.env.remove("CAUTIO_RECEIPT_DIR")
+            put("$profile/roots.pem",roots)?
+        }
         remove("$profile/sign")?
         copy("/usr/bin/false","$profile/sign")?
         perms("$profile/sign","700")?

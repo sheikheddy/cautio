@@ -16,5 +16,6 @@ ops.recover verified blocks only and publish without clobbering
 ops.return archive enforces names, single result set, sizes and completeness
 ops.rubric requires all 31 distinct traits without warnings or failures
 ops.runtime manifest refuses duplicate, malformed and redirected records
+ops.standalone requires every suite and every preflight property per operation
 ops.validation time preserves the exact instant and requires an offset
 ops.whole record oracle preserves CRLF and skips partial records

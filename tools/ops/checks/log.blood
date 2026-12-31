@@ -13,7 +13,11 @@ priv fn signed_case(tmp:str,name:str,exe:str)->Case needs { std.sys.Process,std.
     let _=cli(c,["index"])?
     c
 }
-priv fn init_log(c:Case)->str needs { std.sys.Process } fails { std.sys.IoError } { cli(c,["check","--init-log","${c.dir}/log"])? }
+priv fn init_log(c:Case)->str needs { std.sys.Process } fails { std.sys.IoError } {
+    let args:Vec<str>=["check","--init-log","${c.dir}/log"]
+    if !c.env.contains("CAUTIO_LOG_PASSPHRASE_FILE") {args.push("--unencrypted-key")}
+    cli(c,move args)?
+}
 priv fn log_checks(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
     let c=signed_case(tmp,"encrypted",exe)?
     let d=c.dir
@@ -35,6 +39,7 @@ priv fn log_checks(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.E
     c.env.insert("CAUTIO_LOG_PASSPHRASE_FILE","$d/link")
     refuse(c,["check","--init-log",log.clone()])?
     c.env.insert("CAUTIO_LOG_PASSPHRASE_FILE",secret.clone())
+    refuse(c,["check","--init-log",log.clone(),"--unencrypted-key"])?
     need(!init_log(c)?.contains(pass),"passphrase in output")?
     let key=one("$d/trust","key.pem")?
     let head=one("$d/trust","HEAD")?
@@ -74,7 +79,9 @@ priv fn log_checks(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.E
     }
     let plain=signed_case(tmp,"unencrypted",exe)?
     let w=plain.dir
-    refuse(plain,["check","--init-log","${plain.root}/inside"])?
+    refuse(plain,["check","--init-log","$w/log"])?
+    need(!exists("$w/log")? && !exists("$w/trust")?,"missing passphrase created signing state")?
+    refuse(plain,["check","--init-log","${plain.root}/inside","--unencrypted-key"])?
     let _=init_log(plain)?
     let k=one("$w/trust","key.pem")?
     hard(k,"$w/alias")?

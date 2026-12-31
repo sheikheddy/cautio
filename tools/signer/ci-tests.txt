@@ -1,4 +1,5 @@
 signer.PEM parser refuses unrelated trailing bytes
+signer.authorization requires explicit success and the original chain in both locations
 signer.chain framing accepts CRLF and rejects incomplete or mixed input
 signer.signer accepts only bounded ES384 requests
 signer.signer refuses empty or multiply linked chain files

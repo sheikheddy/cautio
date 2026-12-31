@@ -2,31 +2,40 @@
 
 [Upstream revision d324d0f6](https://github.com/iabdullah215/apple-security-harness/tree/d324d0f6e479da7dfcc47ecfe0cc1165b26e006c) · [Earlier controls and failed assertions](#application-controls)
 
-Each ID identifies one **passing** line in the archived output, numbered in source order within its own run. The expectation column summarizes that line. The final column explains how the idea applies to Cautio or why it has no equivalent. Several expectations can exercise a single control. These counts measure audit coverage, with overlapping Cautio tests.
+Each ID identifies one **passing** line in the archived output, numbered in source order within its own run. The expectation column summarizes that line. The final column explains how the idea applies to Cautio. Several expectations can exercise a single control. These counts measure audit coverage, with overlapping Cautio tests.
 
-| Original run | Strengthened | Existing | Outside scope | Reviewed |
+| Original run | Strengthened | Existing | Adapted | Reviewed |
 | --- | ---: | ---: | ---: | ---: |
 | L · Linux isolated self-tests | 34 | 9 | 14 | 57 |
 | M · macOS synthetic scanner fixtures | 22 | 10 | 10 | 42 |
 | **Total** | **56** | **19** | **24** | **99** |
 
-**Strengthened** includes new regression checks and stricter validation. **Existing** means Cautio already enforced the relevant application rule. **Outside** means the original behavior has no appropriate local operation. Analogies transfer a safety property only. For example, two isolated signed histories can demonstrate record pairing. They cannot demonstrate anything about a second macOS boot.
+**Strengthened** includes new regression checks and stricter validation. **Existing** means Cautio already enforced the relevant application rule. **Adapted** identifies the 24 items previously marked **Outside**. These have no direct equivalent in Cautio. The new tests exercise the underlying safety properties at the application boundary. For example, two isolated signed histories can demonstrate record pairing. They cannot demonstrate anything about a second macOS boot.
 
 ## Where to verify the changes
 
+- [Boundary suite](../tools/ops/checks/boundary.blood) covers the 24 adaptations together with [helper](../helpers.blood), [receipt](../receipt.blood) and [signer](../tools/signer/signer.blood) unit tests. See [how to read these checks](#the-24-adaptations).
 - [Evidence suite](../tools/ops/checks/evidence.blood) covers guidance, observation, review, pairing, replay, anchors, disclosure, coverage and trust. It uses disposable files, test certificates and local helpers.
 - [Log](../log.blood) and [CLI](../check.blood) handle the optional `--append-reviewed` operation. See [usage and limitations](../docs/guide.md#preview-a-checkpoint). A preview is an unsigned comparison record and can be fabricated by someone who controls it.
 - [Receipt validation](../receipt.blood) and [receipt model](../receipt_model.blood) enforce the C2PA profile, canonical encoded values, unambiguous fields, one measured exclusion and the hash of the covered bytes.
 - [Harness](../tools/ops/checks/harness.blood) checks every required result in each suite. [Operations validation](../tools/ops/checks/receipt.blood) binds trust to the correct signature. [Dependency report checks](../tools/ops/scan.blood) have synthetic positive and negative inputs. A report with zero matches cannot certify the inventory is vulnerability-free.
 - [Preflight](../tools/ops/checks/preflight.blood), [routing](../tools/ops/checks/routing.blood), [macOS](../tools/ops/checks/mac.blood), [signed log](../tools/ops/checks/log.blood), [signer](../tools/signer/signer.blood) and [path checks](../paths.blood) cover the earlier controls. The signer authorization flow is source-reviewed only. No real Keychain or user approval prompt is used in these tests.
 
-Run `build/ops harness ./build/macos/cautio` on macOS with the [test helpers](README.md). Use `build/ops evidence-suite ./build/macos/cautio` for just the nine new end-to-end checks. [Project CI](../.github/ci/README.md) and the unfiltered [Blood test run](README.md#sqlite-integration-tests) exercise additional parser and inventory cases.
+Run `build/ops harness ./build/macos/cautio` on macOS with the [test helpers](README.md). Use `build/ops evidence-suite ./build/macos/cautio` for just the nine evidence checks. [Project CI](../.github/ci/README.md) and the unfiltered [Blood test run](README.md#sqlite-integration-tests) exercise additional parser and inventory cases.
+
+## The 24 adaptations
+
+Filter the tables below for **Adapted** to find all 14 Linux and 10 macOS cases. Each row names the regression check. Run `build/ops boundary-suite ./build/macos/cautio` to see the eleven results. The signer request limits also have dedicated tests in `tools/signer`.
+
+The runner uses disposable credentials and records operation names at the helper boundary. It checks the order of calls, the files and arguments that cross that boundary, and the absence of calls after a refusal. It changes selected inputs after successful verification and checks for both refusal and the absence of a published receipt. The **staging** and **checkpoint** cases extend the lifetime checks to offline validation settings and the trusted HEAD.
+
+Terminal input and known automation markers help prevent accidental production requests. These checks cannot authenticate a person. The tests use a temporary terminal only with synthetic profiles. Directory and certificate comparisons apply when both profiles are configured. They cannot establish that two different certificates use different private keys. File checks before and after a call can detect persistent changes, while a transient change restored between checks may go undetected.
 
 ## Linux isolated checks
 
 | ID | Upstream expectation | Disposition | Cautio rule or limitation |
 | --- | --- | --- | --- |
-| L01 | Pool inventory of eight constants | Outside | No kernel constant pool is used or enumerated. |
+| L01 | Pool inventory of eight constants | Adapted | **Inventory**. Compare all eight advertised check flags with an independent set. A missing, extra or repeated operation fails. |
 | L02 | Predicted register value | Existing | Preflight log prediction compares independently verified CMS content with the proposed digest. |
 | L03 | Matched bits versus controlled bits | Existing | Receipt checks separate a valid signature from issuer trust. A public test key remains untrusted. |
 | L04 | Prediction precedes the event | Strengthened | Observation and replay check the local time before signing and verify the resulting signed payload. |
@@ -35,23 +44,23 @@ Run `build/ops harness ./build/macos/cautio` on macOS with the [test helpers](RE
 | L07 | Transformed marker | Strengthened | Disclosure recognizes alternate hex and Base64 forms of fixture markers. |
 | L08 | No hits alone cannot prove safety | Strengthened | Disclosure requires a visible control. The dependency report must identify the expected input and Rust matching policy. |
 | L09 | Base64 container contents | Strengthened | Disclosure decodes and inspects the embedded manifest. The CLI rejects noncanonical encodings. |
-| L10 | Faulting load destination | Outside | Cautio does not decode CPU instructions or crash registers. |
+| L10 | Faulting load destination | Adapted | **Errors**. Attribute a helper failure to CMS verification and the exact log entry. Private helper diagnostics stay out of the CLI error. |
 | L11 | Measure actual mask width | Strengthened | The receipt parser decodes each reference and requires 32 bytes for its declared SHA-256 profile. |
-| L12 | Scratch register convergence | Outside | No instruction-level register flow analysis. |
-| L13 | Function prologue warning | Outside | No disassembly or machine-code prologues. |
-| L14 | Preservation of saved registers | Outside | No model of a machine stack frame. |
-| L15 | Tail call ends a register lifetime | Outside | No analysis of register lifetimes. |
-| L16 | Infeasible sign extension | Outside | No pointer reconstruction from register fragments. |
-| L17 | Feasible register route | Outside | No register routing or kernel constant selection. |
+| L12 | Scratch register convergence | Adapted | **Calls**. Match the staged CMS entry and its certificate to the same private work directory on each verification. |
+| L13 | Function prologue warning | Adapted | **Helper**. Inspect executable mode before invoking a helper. A set-group-ID test program must be refused without a call. |
+| L14 | Preservation of saved registers | Adapted | **Lifetime**. Change the staged certificate after verification. Refuse to initialize, verify or append. Keep the prior checkpoint intact. |
+| L15 | Tail call ends a register lifetime | Adapted | **Lifetime**. Check scratch cleanup after success and after rejection. A second request must get a different scratch path. |
+| L16 | Infeasible sign extension | Adapted | **Signer**. Reject negative, signed, padded, undersized and overflowing reservation sizes before user authorization. |
+| L17 | Feasible register route | Adapted | **Signer**. Accept both valid size boundaries and verify a disposable ES384 signing request reaches its intended handler. |
 | L18 | Identical trailer | Existing | Receipt drawing requires the original suffix byte for byte. A changed element fails. |
 | L19 | Explicit benign-only mode | Existing | Routing owner isolates test and production profiles. The harness only requests test receipts with disposable keys. |
 | L20 | Read state at run time | Existing | Preflight live-state checks change ACLs, signer permissions and HEAD between observations. |
 | L21 | Start from an empty directory | Existing | The harness relocates each child into a fresh cwd, home and temporary directory. |
 | L22 | Timestamped prediction | Strengthened | Observation brackets the preview time with two live clock readings. Review rejects zero and future times. |
 | L23 | Refusal without confirmation | Strengthened | Reviewed append requires an explicit private proposal. The ordinary append command retains its prior behavior. |
-| L24 | Non-terminal gate | Outside | The supplied signer reads bytes from a pipe. Its authorization channel is macOS LocalAuthentication. |
-| L25 | Terminal success gate | Outside | An interactive terminal does not establish signing permission. The supplied signer asks macOS for authorization. |
-| L26 | Agent-context gate | Outside | No kernel action exists. The supplied production signer requires user authentication per request. Agent identity is not inferred. |
+| L24 | Non-terminal gate | Adapted | **Session**. Reject production receipt requests through a pipe or null input before invoking any helper. |
+| L25 | Terminal success gate | Adapted | **Session**. Use a temporary terminal to pass the input check. An untrusted issuer must still fail the independent roots check. |
+| L26 | Agent-context gate | Adapted | **Session**. Test CI and known agent markers, including an agent with a terminal. Neither route may invoke the signer. |
 | L27 | Repeat in a separate boot | Strengthened | Pairing initializes two independent folders and histories. This checks independence without restarting macOS. |
 | L28 | Pair each prediction with its result | Strengthened | Pairing swaps previews in both directions and refuses both. Replay verifies signed bytes against the right proposal. |
 | L29 | Bounded title | Existing | The receipt profile requires the exact fixed title for each mode. Altered titles fail the report test. |
@@ -61,14 +70,14 @@ Run `build/ops harness ./build/macos/cautio` on macOS with the [test helpers](RE
 | L33 | Derived value matches inputs | Strengthened | Coverage recomputes the data digest from the visible SVG and measured boundaries. |
 | L34 | Wrong derived value | Strengthened | Coverage tests alter one covered byte and a reported exclusion and require rejection. |
 | L35 | Separate privileged and client roles | Existing | macOS file tests exercise owner and ACL restrictions. Production signing is delegated to a separate executable. |
-| L36 | Read fault syndrome | Outside | There is no CPU fault-syndrome decoder. |
-| L37 | Client-to-daemon UID trace | Outside | Cautio runs locally and has no privileged daemon or unified-log identity correlator. |
+| L36 | Read fault syndrome | Adapted | **Errors**. Distinguish output overflow from an ordinary failed command. Unit tests also cover timeouts, launch errors and invalid UTF-8. |
+| L37 | Client-to-daemon UID trace | Adapted | **Calls**. Observe the actual CLI-to-helper arguments and environment. Reject inherited secret markers, unexpected authority or a passphrase reference on a verification call. |
 | L38 | Session identity match | Strengthened | Pairing checks root digest and previous signed HEAD together. A different history fails. |
 | L39 | Independent runs have distinct evidence | Strengthened | Two newly initialized histories reject each other's proposals. Replay rejects the earlier state of the same history. |
 | L40 | Require a benign control | Strengthened | Evidence checks restored verification, successful publication and a visible disclosure marker before accepting negative results. |
 | L41 | Keep records associated individually | Strengthened | Replay leaves both original and fresh review files unchanged and matches the successful append to the fresh payload. |
 | L42 | Attachment cap | Existing | Receipt SVG reads stop at 256 KiB, CMS entries at 64 KiB. The signer bounds request length and reservation size. |
-| L43 | Agent gate in an alternate mode | Outside | No second privileged execution mode. Routing owner checks that test settings cannot authorize production issuance. |
+| L43 | Agent gate in an alternate mode | Adapted | **Roles**. Keep automated development receipts separate. A test request cannot reuse the configured production directory or leaf certificate, including via an alias. |
 | L44 | Hexadecimal disclosure | Strengthened | Disclosure tests both uppercase and lowercase hexadecimal text. |
 | L45 | Binary disclosure | Strengthened | The marker check handles binary prefixes, zero bytes, the CMS envelope and decoded C2PA data. |
 | L46 | Benign lookalike | Strengthened | Disclosure accepts a one-character near miss. Only the actual fixture token counts. |
@@ -89,26 +98,26 @@ Run `build/ops harness ./build/macos/cautio` on macOS with the [test helpers](RE
 | ID | Upstream expectation | Disposition | Cautio rule or limitation |
 | --- | --- | --- | --- |
 | M01 | Continue after an undecodable word | Existing | Routing and the harness retain failures and run remaining independent scenarios. Invalid evidence in a single decision still fails closed. |
-| M02 | Kernel extension address range | Outside | There is no kernel image loader or extension address space. |
+| M02 | Kernel extension address range | Adapted | **Roles**. Resolve profile directories before testing overlap. Exercise a direct path and a symbolic link to the same directory. |
 | M03 | Narrow product versus wide arithmetic | Existing | Folder size formatting has a maximum signed integer test. Directory walks check byte budgets before subtracting. |
 | M04 | Index guard | Existing | The CLI argument matrix exercises missing, empty and excess operands before lookup. Signer arguments are checked before indexing. |
 | M05 | Check both ends of a length | Strengthened | Coverage requires the exact start and exact length. Missing, offset, extended and duplicate exclusions fail. |
 | M06 | Do not trust a returned size | Strengthened | Coverage derives the range from the staged SVG. A validator reporting a different start cannot publish it. |
 | M07 | Verify input size before use | Strengthened | Reviewed append bounds the read and compares the entire document. The CLI rejects trailing data. |
-| M08 | Resolve a kernel stub to a copy length | Outside | There is no stub resolver or machine-code copy analysis. |
-| M09 | Identify the matching authenticated callback | Outside | No kernel callback metadata is consumed. |
+| M08 | Resolve a kernel stub to a copy length | Adapted | **Helper**. Follow the configured helper to the executable and enforce its per-tool output budget. Reject an alias redirected while verification is running. |
+| M09 | Identify the matching authenticated callback | Adapted | **Roles**. Compare the decoded signing leaf across profiles. Changing line endings or adding intermediates cannot produce a different leaf identity. |
 | M10 | Unchecked dynamic type | Strengthened | The review rejects stringified integers. Duplicate or escaped-equivalent JSON names fail before lookup. |
 | M11 | Accept checked types | Strengthened | A canonical preview and genuine SDK reports pass. The receipt model checks all accepted event orders. |
-| M12 | Name a virtual callee | Outside | No virtual-call disassembler. |
-| M13 | Map discriminator to virtual slot | Outside | No virtual-table metadata. |
-| M14 | Map function to virtual slot | Outside | No function-address lookup. |
+| M12 | Name a virtual callee | Adapted | **Calls**. Record the actual operation at the helper boundary. Confirm exactly one external signer invocation on the issuer route. |
+| M13 | Map discriminator to virtual slot | Adapted | **Calls**. Match the operation to its intended handler. Key creation, signing and verification have different required arguments. |
+| M14 | Map function to virtual slot | Adapted | **Profile**. Check that the selected signer still belongs to the same profile. A changed roots file blocks publication, and restoring it permits a fresh request. |
 | M15 | Account for both entry tables | Existing | Routing exercises both test and production dispatch and both implicit and explicit collection selection. |
 | M16 | Distinguish structured evidence from text | Strengthened | Trust inserts the trusted keyword into an unrelated field of an issuer report. The missing success event still fails. |
 | M17 | Emit only eligible handlers | Strengthened | Every required validation event is bound to its code and destination. Extra trust in public mode fails. |
-| M18 | Find a stripped function boundary | Outside | No stripped executable analysis. |
-| M19 | Reachability from a call root | Outside | No static machine-code call graph. |
-| M20 | Recover reverse callers | Outside | No reverse call graph. |
-| M21 | List typed parameters in a binary | Outside | No static binary type or taint analysis. |
+| M18 | Find a stripped function boundary | Adapted | **Framing**. Parse the full certificate chain. Reject an incomplete block, noncanonical Base64 or extra data outside a certificate. |
+| M19 | Reachability from a call root | Adapted | **Calls**. Trace complete CLI requests through real helper invocations. Require the expected order and count, including creation followed by independent validation. |
+| M20 | Recover reverse callers | Adapted | **Calls**. Check which callers can reach signing. Preview, plain verification and replay rejection must not reach a signing call. |
+| M21 | List typed parameters in a binary | Adapted | **Calls**. Check which operations can receive a private-key path or passphrase reference. Ensure receipt validation receives neither. |
 | M22 | Narrow addition under a wide comparison | Strengthened | Coverage compares against measured offsets by subtraction. It rejects a claimed maximum unsigned length without adding it to a start value. |
 | M23 | Destination sized from source | Existing | File hashing reads exactly the remaining bytes in bounded chunks. Signer tests enforce bounded input and buffer reservation. |
 | M24 | Repeated reads of mutable data | Strengthened | The anchors test changes HEAD and signer.pem independently. The CLI rechecks both at the end of log verification and before extending the log. |
@@ -179,7 +188,7 @@ The upstream self-tests were separate from the four-script diagnostic. The Linux
 | Original expectation | Cautio check |
 | --- | --- |
 | Userspace prefire targets the user slot | Preview the explicit collection even when a different collection is configured. Distinguish an omitted directory from an empty argument. |
-| `dispscan` finds one dispatch table | Reject all 49 pairs of competing or repeated operation flags without changing any files. |
+| `dispscan` finds one dispatch table | Reject all 64 pairs of competing or repeated operation flags without changing any files. |
 | `ucmeta` reads each selector shape | Reject missing, empty or surplus operands before a helper runs. Accept a well-formed append. |
 | `uckexts` maps handlers to their owning extension | Keep the production signer and test signer settings separate. Count calls to a disposable signer. |
 | `uchandlers` lists only handlers in range | Check exact filenames against the range from 1 through the trusted entry count, including on case-insensitive volumes. |
@@ -188,12 +197,22 @@ The upstream self-tests were separate from the four-script diagnostic. The Linux
 
 Run `build/ops routing-suite ./build/macos/cautio` for these seven scenarios, or `build/ops harness ./build/macos/cautio` for the entire isolated suite. These results describe Cautio only. They do not establish the causes of the upstream failures.
 
-### Upstream diagnostic
+### Standalone verification
 
-For a separate source comparison, give the Blood runner a local checkout of the pinned harness.
+The [runner](../tools/ops/checks/harness.blood) checks the three upstream reference files against their pinned hashes before running the eight application suites. It gives each suite a fresh copy of Cautio, an empty working directory and a private home. It rejects changes to the binary or files left in the working directory. Use absolute paths when running outside the checkout.
 
 ```sh
 build/ops standalone /path/to/apple-security-harness ./build/macos/cautio
 ```
 
-The [adapter](../tools/ops/checks/harness.blood) checks three upstream file hashes, runs each of the four original suite categories in isolation and applies local source checks to the Blood tests. It does not execute upstream Python or interact with the kernel. Its text matches can differ from the original upstream report. Missing kernel-specific terms make this diagnostic exit nonzero. Use the behavioral controls above for Cautio.
+The runner requires the exact result lines and independently checks that every row and column of the [checkpoint table](#checkpoint-controls) has a result. Missing or duplicate results fail. CI separately checks the suite sources for nonportable dependencies. No upstream Python or kernel tests run.
+
+### Upstream diagnostic
+
+The original `standalone` source comparison is available as `standalone-source`. Run it from the repository root.
+
+```sh
+build/ops standalone-source /path/to/apple-security-harness ./build/macos/cautio
+```
+
+It verifies the same reference files, runs the four original suite categories and looks for portability problems and kernel terms in the Blood sources. Its text matches can differ from the upstream report. It still exits nonzero for the 16 missing kernel criteria. An application pass makes no claim about those criteria.

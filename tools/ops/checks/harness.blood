@@ -1,25 +1,56 @@
 namespace ops
-// Run each suite with only its public command-line interface and a private home.
-priv fn harness(tmp:str,binary:str,upstream:str) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
-    mac()?
-    let diagnostic=upstream!=""
-    if diagnostic {
-        let tree="$upstream/asbflag"
-        pin("$tree/__init__.py","5605b47f48586c8045286bdb8f712d953e63b1aca5ce76fa7baa57e1f820f44a")?
-        pin("$tree/standalone.py","cf0bbf772ecd35f1259321fa683d700af2993045e54681d8900d96a9b2dc4895")?
-        pin("$tree/util.py","35e408126a43126cae650ba9ac52b7c9d47e155086b1a93bd3c9f8158de3d365")?
+@derive(Copy)
+priv enum HarnessMode { Local, Standalone, Source }
+
+priv fn check_reference(root:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    need(!root.is_empty(),"missing upstream directory")?
+    let tree=std.path.join(abs(root)?,"asbflag")
+    need(abs(tree)?==tree,"linked upstream directory")?
+    for (name,digest) in [
+        ("__init__.py","5605b47f48586c8045286bdb8f712d953e63b1aca5ce76fa7baa57e1f820f44a"),
+        ("standalone.py","cf0bbf772ecd35f1259321fa683d700af2993045e54681d8900d96a9b2dc4895"),
+        ("util.py","35e408126a43126cae650ba9ac52b7c9d47e155086b1a93bd3c9f8158de3d365")
+    ] {
+        need(sha(safe("$tree/$name",65536)?)==digest,"unexpected upstream file $name")?
     }
-    copy(binary,"$tmp/cautio")?
-    perms("$tmp/cautio","700")?
+}
+
+priv fn suite_names(mode:HarnessMode)->Vec<str> {
+    if mode is .Source {return ["mac","log","receipt","signer"]}
+    ["mac","log","receipt","signer","preflight","routing","evidence","boundary"]
+}
+
+priv fn local_dependency(src:str)->Option<str> {
+    for pat in ["os.setxattr","os.getxattr","os.listxattr","/proc/","os.sendfile","\"/users/","\"../"] {
+        if src.contains(pat) {return .Some(pat.clone())}
+    }
+    .None
+}
+
+// Keep source portability in the checkout gate even when the standalone
+// application suite runs from a directory containing no source files.
+priv fn suite_portability() needs {std.sys.Fs} fails {std.sys.IoError} {
+    for source in ["mac","log","receipt","preflight","routing","evidence","boundary","cli"] {
+        let src=read("tools/ops/checks/$source.blood")?.lower()
+        if local_dependency(src) is .Some(pattern) {fail reject("$source local dependency $pattern")}
+    }
+}
+
+// Run each suite with only its public command-line interface and a private home.
+priv fn harness(tmp:str,binary:str,mode:HarnessMode) needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
+    mac()?
+    let original=sha(safe(binary,67108864)?)
     let failed=Vec.new<str>()
-    let suites:Vec<str>=["mac","log","receipt","signer"]
-    if !diagnostic {suites.push("preflight"); suites.push("routing"); suites.push("evidence")}
-    for name in suites {
+    let passed=Set.new<str>()
+    for name in suite_names(mode) {
         let d="$tmp/$name"
         mkdir(d)?
         for sub in ["home","tmp","cwd"] {mkdir("$d/$sub")?}
+        copy(binary,"$d/cautio")?
+        perms("$d/cautio","700")?
+        need(sha(safe("$d/cautio",67108864)?)==original,"changed Cautio input for $name")?
         double_at("$d/ops")?
-        let cmd=command("$d/cwd","$d/ops",["$name-suite","$tmp/cautio"])
+        let cmd=command("$d/cwd","$d/ops",["$name-suite","$d/cautio"])
         let vars:Vec<str>=["PATH=${env("PATH")}","HOME=$d/home","TMPDIR=$d/tmp","ASBFLAG_NO_FIRE=1","ASB_STATE=$d/state"]
         for key in ["CAUTIO_OPENSSL","CAUTIO_C2PATOOL","CAUTIO_PDFTOTEXT"] {
             if env(key)!="" {vars.push("$key=${env(key)}")}
@@ -27,17 +58,17 @@ priv fn harness(tmp:str,binary:str,upstream:str) needs { std.sys.Process,std.sys
         cmd.env=.Some(move vars)
         cmd.timeout_ns=600000000000
         let result=try output(cmd,true)
+        if !std.sys.Fs.list("$d/cwd")?.is_empty() {failed.push("$name wrote to its empty working directory")}
+        if sha(safe("$d/cautio",67108864)?)!=original {failed.push("$name changed the tested executable")}
         if result is .Ok(log) {
-            if suite_complete(name,log) {std.sys.Stdio.write_out(log)?}
+            if suite_complete(name,log) && passed.insert(name.clone()) {std.sys.Stdio.write_out(log)?}
             else {failed.push("$name incomplete or unexpected results")}
         } else {failed.push("$name failed to run or returned failure")}
-        if diagnostic {
+        if mode is .Source {
             // Both receipt modes run receipt_checks, with a different issuer flag.
             let source=if name=="signer" {"receipt"} else {name.clone()}
             let src=read("tools/ops/checks/$source.blood")?.lower()
-            for pat in ["os.setxattr","os.getxattr","os.listxattr","/proc/","os.sendfile","\"/users/","\"../"] {
-                if src.contains(pat) {failed.push("$name local dependency $pat")}
-            }
+            if local_dependency(src) is .Some(pattern) {failed.push("$name local dependency $pattern")}
             for label in ["commpage","--no-fire","verify","slide","predict"] {
                 let found=src.contains(label) || (label=="verify" && (src.contains("reread") || src.contains("re-read"))) ||
                     (label=="commpage" && (src.contains("comm_page") || src.contains("asb_target") || src.contains("fffffc000") || src.contains("0x320") || src.contains("0x330")))
@@ -46,7 +77,36 @@ priv fn harness(tmp:str,binary:str,upstream:str) needs { std.sys.Process,std.sys
         }
     }
     need(failed.is_empty(),"${failed.len()} failed assertions\n${std.text.join(failed,"\n")}")?
+    if !(mode is .Source) {
+        need(all_suites(passed),"incomplete Cautio suite inventory")?
+    }
+    if mode is .Standalone {
+        emit("PASS Cautio standalone application checks including all 16 preflight controls")?
+        return
+    }
     emit("PASS isolated Cautio suites")?
+}
+
+priv fn all_suites(passed:Set<str>)->bool {
+    passed.len()==8 && passed.contains("mac") && passed.contains("log") && passed.contains("receipt") &&
+        passed.contains("signer") && passed.contains("preflight") && passed.contains("routing") &&
+        passed.contains("evidence") && passed.contains("boundary")
+}
+
+// Check the four properties per operation independently of the expected
+// descriptions. An accidental deletion in both inventories must still fail.
+priv fn preflight_complete(log:str)->bool {
+    let pending=Set.new<str>()
+    for area in ["mac","log","receipt","signer"] {
+        for property in ["live state","dry run","trace","prediction"] {
+            let _=pending.insert("PASS preflight $area $property")
+        }
+    }
+    for row in log.lines() {
+        let parts=row.split(" - ")
+        if parts.len()!=2 || parts[1].is_empty() || !pending.remove(parts[0]) {return false}
+    }
+    pending.is_empty()
 }
 
 // A successful child exit is necessary but cannot establish coverage by itself.
@@ -91,6 +151,19 @@ priv fn suite_lines(name:str)->Vec<str> {
         "PASS routing binding",
         "PASS routing coverage"
     ] }
+    if name=="boundary" { return [
+        "PASS boundary inventory",
+        "PASS boundary calls",
+        "PASS boundary lifetime",
+        "PASS boundary errors",
+        "PASS boundary helper",
+        "PASS boundary session",
+        "PASS boundary roles",
+        "PASS boundary framing",
+        "PASS boundary profile",
+        "PASS boundary staging",
+        "PASS boundary checkpoint"
+    ] }
     if name=="evidence" { return [
         "PASS evidence guidance",
         "PASS evidence observation",
@@ -107,13 +180,38 @@ priv fn suite_lines(name:str)->Vec<str> {
 priv fn suite_complete(name:str,log:str)->bool {
     let expected=suite_lines(name)
     if expected.is_empty() || !log.ends_with("\n") {return false}
+    if name=="preflight" && !preflight_complete(log) {return false}
     let remaining=Set.new<str>()
     for label in expected {if !remaining.insert(label.clone()) {return false}}
     for row in log.lines() {if !remaining.remove(row) {return false}}
     remaining.is_empty()
 }
+test "standalone requires every suite and every preflight property per operation" {
+    let names=suite_names(.Standalone)
+    assert names==suite_names(.Local) && names.len()==8 && suite_names(.Source).len()==4
+    let present=Set.new<str>()
+    for name in names {assert present.insert(name.clone())}
+    assert all_suites(present)
+    for name in names {
+        assert present.remove(name)
+        assert !all_suites(present)
+        assert present.insert(name.clone())
+    }
+    let labels=suite_lines("preflight")
+    let body=std.text.join(labels,"\n")
+    assert labels.len()==16 && preflight_complete("$body\n")
+    for label in labels {
+        assert !preflight_complete(body.replace(label,""))
+        assert !preflight_complete("$body\n$label\n")
+        assert !preflight_complete(body.replace(label,"PASS preflight unknown trace - unrelated"))
+    }
+    assert !preflight_complete("commpage --no-fire verify slide predict\n")
+    assert local_dependency("open /proc/status").is_some()
+    assert local_dependency("read(\"../fixture\")").is_some()
+    assert local_dependency("read(\"fixture\")").is_none()
+}
 test "harness requires exactly the expected results from each suite" {
-    for name in ["mac","log","receipt","signer","preflight","routing","evidence"] {
+    for name in ["mac","log","receipt","signer","preflight","routing","evidence","boundary"] {
         let labels=suite_lines(name)
         let body=std.text.join(labels,"\n")
         let log="$body\n"

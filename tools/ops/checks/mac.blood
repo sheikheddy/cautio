@@ -1,6 +1,10 @@
 namespace ops
 priv fn fixture_dispatch(path:str,a:Vec<str>)->bool needs { std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio } fails { std.sys.IoError } {
     let base=std.path.parent(path)??""
+    if (path=="$base/observe-ssl" || path=="$base/observe-receipt") && exists("$base/observations")? {
+        observe_helper(base,a,path=="$base/observe-ssl")?
+        return true
+    }
     if path=="$base/verify-only" && exists("$base/fixture-only")? {
         if a.len()<2 || a[0]!="cms" || a[1]!="-verify" {
             put("$base/unexpected","non-verification call")?
@@ -65,7 +69,9 @@ priv fn fixture_dispatch(path:str,a:Vec<str>)->bool needs { std.sys.Process,std.
         return true
     }
     if path=="$base/sign" && exists("$base/fixture-only")? {
-        need(a.len()>=4 && a[2]=="--alg" && a[3]=="es384" && env("C2PA_PRIVATE_KEY")=="","signer isolation")?
+        need(a.len()==4 && a[0]=="--reserve-size" && a[2]=="--alg" && a[3]=="es384" && env("C2PA_PRIVATE_KEY")=="","signer isolation")?
+        let capacity=std.num.parse_u64(a[1])??0
+        need(capacity>=128 && capacity<=131072 && a[1]=="$capacity","noncanonical signer reservation")?
         let previous=if exists("$base/calls")? {read("$base/calls")?} else {""}
         put("$base/calls","${previous}called\n")?
         let cmd=command(base,read("$base/fixture-only")?,["dgst","-sha384","-sign","leaf.key","-passin","file:password"])
@@ -179,7 +185,7 @@ priv fn mac_checks(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.E
             acl("$d/.cautio-trust","allow list,search")?
             defer clear_acl("$d/.cautio-trust")?
             c.env.insert("CAUTIO_OPENSSL","/usr/bin/false")
-            refuse(c,["check","--init-log","$d/log"])?
+            expect_refusal(c,["check","--init-log","$d/log","--unencrypted-key"],"macOS")?
             need(!exists("$d/log")? && std.sys.Fs.list("$d/.cautio-trust")?.is_empty(),"trust ACL")?
         } else {
             let helper="$d/cautio-fixture-pdf"
@@ -188,7 +194,7 @@ priv fn mac_checks(tmp:str,exe:str) needs { std.sys.Process,std.sys.Fs,std.sys.E
                 acl(helper,"allow append")?
                 defer clear_acl(helper)?
                 c.env.insert("CAUTIO_OPENSSL",helper.clone())
-                refuse(c,["check","--init-log","$d/log"])?
+                expect_refusal(c,["check","--init-log","$d/log","--unencrypted-key"],"macOS")?
                 need(!exists("$d/log")? && !exists("$d/invoked")?,"openssl ACL")?
                 continue
             }

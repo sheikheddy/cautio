@@ -264,7 +264,7 @@ priv fn is_pdf(data: [u8]) -> bool {
 
 priv fn run_pdftotext(path: str) -> str needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } {
     (try {
-        let cmd = helper_command("pdftotext", "CAUTIO_PDFTOTEXT")?
+        let helper = resolve_helper(.Pdf)?
         // Poppler opens a path. Hand it a bounded private copy, never a mutable archive path.
         let tmp = std.r#test.TempDir.with_prefix("cautio-pdf")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -287,10 +287,8 @@ priv fn run_pdftotext(path: str) -> str needs { std.os.Libc, std.sys.Fs, DarwinA
             }
         }
         if std.sys.Fs.stat_fd(input)? != st || std.sys.Fs.stat(path)? != st { return "" }
-        cmd.cwd = dir.clone()
-        cmd.env = .Some(["HOME=$dir", "PATH=$HELPER_PATH"])
-        cmd.args = ["-q", "-enc", "UTF-8", "input.pdf", "-"]
-        normalize(helper_output(cmd, 8388608, "PDF extraction")?)
+        let args: Vec<str> = ["-q", "-enc", "UTF-8", "input.pdf", "-"]
+        normalize(helper_output(helper, dir, move args, "PDF extraction")?)
     }).ok() ?? ""
 }
 

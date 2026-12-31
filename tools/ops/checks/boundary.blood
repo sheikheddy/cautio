@@ -1,0 +1,287 @@
+namespace ops
+
+// The parent CLI needs terminal input for an issuer request. Only exercise
+// refusal using a disposable issuer. Never use a personal signing identity.
+priv fn terminal_refusal(c:Case,args:Vec<str>,reason:str) needs {std.sys.Process} fails {std.sys.IoError} {
+    let argv:Vec<str>=["-q","/dev/null",c.exe.clone()]
+    for a in args {argv.push(a.clone())}
+    let cmd=invoke(c,move argv)
+    cmd.program="/usr/bin/script"
+    let r=std.sys.run_bytes(cmd,65536)?
+    need(!r.truncated && !r.timed_out && r.status is .Code {code:1} &&
+        utf(r.stdout)?.contains("blood failure:") && utf(r.stdout)?.contains(reason),"terminal refusal for $reason")?
+}
+
+// A test-only relay records operation names, never argument contents or keys.
+// Classify real calls by their complete purpose before forwarding to the local tool.
+priv fn helper_event(a:Vec<str>,ssl:bool)->str fails {std.sys.IoError} {
+    if ssl && a.len()>=2 {
+        if a[0]=="req" && a.contains("-newkey") {return "keygen"}
+        if a[0]=="cms" && a[1]=="-verify" && a.contains("-nointern") && a.contains("-no-CApath") &&
+            a.contains("-no-CAstore") && a.contains("-cades") && a.contains("-verify_retcode") && !a.contains("-inkey") {return "verify"}
+        if a[0]=="cms" && a[1]=="-sign" && a.contains("-inkey") && a.contains("-signer") {return "sign"}
+    } else if !ssl && a.contains("--settings") && a.contains("offline.json") && !a.contains("-inkey") {
+        if a.contains("--create") && !a.contains("--crjson") {
+            return if a.contains("--signer-path") {"issuer"} else {"public"}
+        }
+        if a.contains("--crjson") && !a.contains("--create") && !a.contains("--signer-path") {return "validate"}
+    }
+    fail reject("unrecognized helper operation")
+}
+priv fn observe_helper(d:str,a:Vec<str>,ssl:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio} fails {std.sys.IoError} {
+    let event=helper_event(a,ssl)?
+    let which=if ssl {"ssl"} else {"receipt"}
+    let target=read("$d/$which-tool")?
+    for key in ["CAUTIO_TEST_SECRET","CAUTIO_TRUST_DIR","CAUTIO_LOG_PASSPHRASE_FILE","CAUTIO_RECEIPT_DIR","CAUTIO_TEST_RECEIPT_DIR"] {
+        need(env(key)=="","ambient helper capability")?
+    }
+    for arg in a {
+        need(!arg.contains("private-name.txt") && !arg.contains("private content") && !arg.contains("secret-marker") &&
+             !arg.contains("$d/library") && (ssl || !arg.contains("$d/trust")),"out-of-scope helper argument")?
+    }
+    let reference="file:$d/passphrase"
+    if event=="keygen" || event=="sign" {
+        let option=if event=="keygen" {"-passout"} else {"-passin"}
+        need(a.len()>=2 && a[a.len()-2]==option && a[a.len()-1]==reference,"missing passphrase reference")?
+    } else {
+        for arg in a {
+            need(!arg.contains("$d/passphrase") && !arg.ends_with("/key.pem") && arg!="-passin" && arg!="-passout",
+                 "key material sent to the wrong helper")?
+        }
+    }
+    let prior=read("$d/observations")?
+    put("$d/observations","$prior$event\n")?
+    let change=if exists("$d/change")? {read("$d/change")?} else {""}
+    if event=="verify" && change=="failure" {fail reject("private diagnostic")}
+    if event=="verify" && change=="overflow" {std.sys.Stdio.write_out(repeated(88,1048577))?; return}
+    let result=run(".",target,a.clone())?
+    if event=="verify" {
+        let staged=""
+        let pin=""
+        let anchor=""
+        for i in 1..a.len() {
+            if a[i-1]=="-in" {staged=a[i].clone()}
+            if a[i-1]=="-certfile" {pin=a[i].clone()}
+            if a[i-1]=="-CAfile" {anchor=a[i].clone()}
+        }
+        let work=std.path.parent(staged)??""
+        need(work!="" && staged=="$work/entry.p7m" && anchor==pin &&
+            (pin=="$work/pinned.pem" || pin=="$work/signer.pem"),"mixed verification inputs")?
+        put("$d/work",work)?
+        if change=="write-pin" && exists("$work/content")? {put(pin,"changed")?}
+        if change=="pin" && file_digest(staged)?==file_digest("$d/log/3.p7m")? {
+            need(pin=="$work/pinned.pem" && sha(safe(pin,16384)?)==read("$d/expected")?,"wrong staged pin")?
+            put(pin,"changed")?
+        }
+        if change=="alias" {
+            need(abs("$d/selected")?=="$d/observe-ssl","wrong helper alias")?
+            remove("$d/selected")?
+            link(target,"$d/selected")?
+        }
+    }
+    if event=="issuer" && change=="profile" {
+        let roots="$d/profile/roots.pem"
+        need(a.contains("$d/profile/sign") && sha(safe(roots,524288)?)==read("$d/expected")?,"wrong signer fixture")?
+        put(roots,"\n${read(roots)?}")?
+    }
+    if event=="validate" && change=="settings" {
+        need(exists("signed.svg")? && exists("offline.json")? && env("HOME")==abs(".")?,"wrong receipt stage")?
+        let config=read("offline.json")?
+        put("offline.json",config.replace("false","true "))?
+    }
+    if event=="validate" && change=="head" {
+        let head=one("$d/trust","HEAD")?
+        need(sha(safe(head,256)?)==read("$d/expected")?,"wrong checkpoint fixture")?
+        put(head,"changed")?
+    }
+    std.sys.Stdio.write_out(result)?
+}
+
+priv fn observed(d:str,expected:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let actual=read("$d/observations")?
+    need(actual==expected,"wrong helper calls, expected $expected got $actual")?
+    put("$d/observations","")?
+}
+
+priv fn call_checks(move c:Case) needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let d=c.dir
+    let log="$d/log"
+    let todo=Set.new<str>()
+    for flag in ["--print-manifest","--init-log","--verify-data","--preflight","--append","--append-reviewed","--receipt","--test-receipt"] {
+        let _=todo.insert(flag.clone())
+    }
+    for line in cli(c,["--help"])?.lines() {
+        if line.starts_with("cautio check --") {need(todo.remove(line.split(" ")[2]),"unknown or repeated operation")?}
+    }
+    need(todo.is_empty(),"incomplete operation inventory")?
+    emit("PASS boundary inventory")?
+    let _=cli(c,["check"])?
+    let _=cli(c,["check","--print-manifest"])?
+    observed(d,"")?
+    put("$d/change","write-pin")?
+    expect_refusal(c,["check","--init-log",log.clone()],"signing self-check failed")?
+    observed(d,"keygen\nsign\nverify\n")?
+    need(!exists(log)? && !exists(read("$d/work")?)?,"failed initialization retained output")?
+    remove("$d/change")?
+    let _=init_log(c)?
+    observed(d,"keygen\nsign\nverify\n")?
+    let verify:Vec<str>=["check","--verify-data",log.clone()]
+    let _=cli(c,verify.clone())?
+    observed(d,"verify\n")?
+    let before=read("$d/work")?
+    need(!exists(before)?,"work retained after verification")?
+    let preview=preview_check(c)?
+    observed(d,"verify\n")?
+    need(read("$d/work")?!=before && !exists(read("$d/work")?)?,"shared scratch directory")?
+    put("$d/review",preview)?
+    let _=cli(c,reviewed_args(c,"$d/review"))?
+    observed(d,"verify\nsign\nverify\n")?
+    expect_refusal(c,reviewed_args(c,"$d/review"),"saved review")?
+    observed(d,"verify\nverify\n")?
+    let _=cli(c,["check","--append",log.clone()])?
+    observed(d,"verify\nverify\nsign\nverify\n")?
+    single_report(cli(c,issue(c,"$d/public.svg"))?,false)?
+    observed(d,"verify\nverify\nverify\npublic\nvalidate\n")?
+    let profile="$d/profile"
+    issuer_fixture(profile,read("$d/ssl-tool")?)?
+    c.env.insert("CAUTIO_TEST_RECEIPT_DIR",profile.clone())
+    single_report(cli(c,issue(c,"$d/issuer.svg"))?,true)?
+    observed(d,"verify\nverify\nverify\nissuer\nvalidate\n")?
+    need(read("$profile/calls")?=="called\n","wrong signer count")?
+    emit("PASS boundary calls")?
+    let original=one("$d/trust","signer.pem")?
+    let digest=file_digest(original)?
+    put("$d/expected",digest)?
+    put("$d/change","pin")?
+    expect_refusal(c,verify.clone(),"staged certificate changed")?
+    observed(d,"verify\nverify\nverify\n")?
+    need(!exists(read("$d/work")?)? && file_digest(original)?==digest,"scratch or trusted certificate changed")?
+    let head=one("$d/trust","HEAD")?
+    let saved=read(head)?
+    put("$d/change","write-pin")?
+    expect_refusal(c,["check","--append",log.clone()],"signing self-check failed")?
+    observed(d,"verify\nverify\nverify\nsign\nverify\n")?
+    need(!exists("$log/4.p7m")? && read(head)?==saved && !exists(read("$d/work")?)?,"failed append changed state")?
+    emit("PASS boundary lifetime")?
+    for failure in ["failure","overflow"] {
+        put("$d/change",failure)?
+        let r=std.sys.run_bytes(invoke(c,verify.clone()),4096)?
+        let error=utf(r.stderr)?
+        let reason=if failure=="failure" {"entry 1 failed"} else {"entry 1 exceeded its output limit"}
+        need(!r.timed_out && !r.truncated && r.status is .Code {code:1} && r.stdout.is_empty() &&
+             error.contains(reason) && !error.contains("private diagnostic"),"wrong helper failure for $failure")?
+        observed(d,"verify\n")?
+    }
+    emit("PASS boundary errors")?
+    remove("$d/change")?
+    perms("$d/observe-ssl","2700")?
+    expect_refusal(c,verify.clone(),"set-ID bits")?
+    observed(d,"")?
+    perms("$d/observe-ssl","700")?
+    link("$d/observe-ssl","$d/selected")?
+    c.env.insert("CAUTIO_OPENSSL","$d/selected")
+    put("$d/change","alias")?
+    expect_refusal(c,verify.clone(),"openssl changed during")?
+    observed(d,"verify\n")?
+    remove("$d/change")?
+    let _=cli(c,move verify)?
+    observed(d,"")?
+    emit("PASS boundary helper")?
+}
+
+priv fn issuer_checks(move c:Case) needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    let d=c.dir
+    let _=init_log(c)?
+    observed(d,"keygen\nsign\nverify\n")?
+    let profile="$d/profile"
+    let prod="$d/production"
+    let dest="$d/refused.svg"
+    let real:Vec<str>=["check","--receipt","$d/log",dest.clone()]
+    let ssl=read("$d/ssl-tool")?
+    issuer_fixture(profile,ssl)?
+    issuer_fixture(prod,ssl)?
+    c.env.insert("CAUTIO_RECEIPT_DIR",prod.clone())
+    expect_refusal(c,real.clone(),"require terminal input")?
+    for key in ["CI","GITHUB_ACTIONS","CODEX_THREAD_ID","CLAUDECODE","CURSOR_AGENT"] {
+        c.env.insert(key.clone(),"fixture")
+        expect_refusal(c,real.clone(),"automated session")?
+        if key=="CODEX_THREAD_ID" {terminal_refusal(c,real,"automated session")?}
+        let _=c.env.remove(key)
+    }
+    observed(d,"")?
+    // A terminal passes the input check, never the independent trust check.
+    terminal_refusal(c,real,"unrecognized C2PA trust snapshot")?
+    observed(d,"verify\n")?
+    need(!exists("$prod/calls")? && !exists(dest)?,"issuer check reached test signer")?
+    emit("PASS boundary session")?
+    link(prod,"$d/alias")?
+    for candidate in [prod.clone(),"$d/alias"] {
+        c.env.insert("CAUTIO_TEST_RECEIPT_DIR",candidate.clone())
+        expect_refusal(c,issue(c,dest),"signer directories must be separate")?
+        observed(d,"verify\n")?
+    }
+    c.env.insert("CAUTIO_TEST_RECEIPT_DIR",profile.clone())
+    let cert=read("$profile/chain.pem")?
+    put("$profile/chain.pem",read("$prod/chain.pem")?.replace("\n","\r\n"))?
+    expect_refusal(c,issue(c,dest),"signer certificates must be separate")?
+    observed(d,"verify\n")?
+    need(!exists("$prod/calls")? && !exists("$profile/calls")? && !exists(dest)?,"crossed roles")?
+    emit("PASS boundary roles")?
+    put("$profile/chain.pem","${cert}trailing data\n")?
+    expect_refusal(c,issue(c,dest),"unexpected certificate chain data")?
+    observed(d,"verify\n")?
+    need(!exists("$profile/calls")? && !exists(dest)?,"malformed chain used")?
+    put("$profile/chain.pem",cert)?
+    emit("PASS boundary framing")?
+    let roots=read("$profile/roots.pem")?
+    put("$d/expected",sha(roots))?
+    put("$d/change","profile")?
+    expect_refusal(c,issue(c,dest),"signer profile changed")?
+    observed(d,"verify\nissuer\n")?
+    need(read("$profile/calls")?=="called\n" && read("$profile/roots.pem")?!=roots && !exists(dest)?,"changed signer profile accepted")?
+    put("$profile/roots.pem",roots)?
+    remove("$d/change")?
+    single_report(cli(c,issue(c,"$d/good.svg"))?,true)?
+    observed(d,"verify\nissuer\nvalidate\n")?
+    need(read("$profile/calls")?=="called\ncalled\n" && !exists("$prod/calls")?,"wrong signer after recovery")?
+    emit("PASS boundary profile")?
+    let _=c.env.remove("CAUTIO_TEST_RECEIPT_DIR")
+    put("$d/change","settings")?
+    expect_refusal(c,issue(c,dest),"staged receipt input changed")?
+    observed(d,"verify\npublic\nvalidate\n")?
+    need(!exists(dest)?,"changed settings accepted")?
+    emit("PASS boundary staging")?
+    let head=one("$d/trust","HEAD")?
+    let saved=read(head)?
+    put("$d/expected",sha(saved))?
+    put("$d/change","head")?
+    expect_refusal(c,issue(c,dest),"checkpoint or signer changed")?
+    observed(d,"verify\npublic\nvalidate\n")?
+    need(read(head)?=="changed" && !exists(dest)?,"stale checkpoint published")?
+    put(head,saved)?
+    remove("$d/change")?
+    single_report(cli(c,issue(c,dest))?,false)?
+    observed(d,"verify\npublic\nvalidate\n")?
+    need(!exists("$prod/calls")?,"production signer used for test receipt")?
+    emit("PASS boundary checkpoint")?
+}
+
+priv fn boundary_suite(tmp:str,exe:str) needs {std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio} fails {std.sys.IoError,std.json.Bad} {
+    for kind in ["calls","issuer"] {
+        let c=signed_case(tmp,kind,exe)?
+        let d=c.dir
+        put("$d/observations","")?
+        put("$d/ssl-tool",executable("CAUTIO_OPENSSL","openssl")?)?
+        put("$d/receipt-tool",executable("CAUTIO_C2PATOOL","c2patool")?)?
+        let random=run(d,read("$d/ssl-tool")?,["rand","-hex","32"])?
+        put("$d/passphrase","secret-marker-$random")?
+        perms("$d/passphrase","600")?
+        c.env.insert("CAUTIO_LOG_PASSPHRASE_FILE","$d/passphrase")
+        double_at("$d/observe-ssl")?
+        double_at("$d/observe-receipt")?
+        c.env.insert("CAUTIO_OPENSSL","$d/observe-ssl")
+        c.env.insert("CAUTIO_C2PATOOL","$d/observe-receipt")
+        c.env.insert("CAUTIO_TEST_SECRET","secret-marker")
+        if kind=="calls" {call_checks(move c)?} else {issuer_checks(move c)?}
+    }
+}

@@ -12,8 +12,34 @@ test "chain framing accepts CRLF and rejects incomplete or mixed input" {
     assert leaf.len()==3 && leaf[0]==1 && leaf[2]==3
     for extra in ["unexpected", "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
                   "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----",
+                  "-----BEGIN CERTIFICATE-----\nYR==\n-----END CERTIFICATE-----",
                   "-----BEGIN OTHER-----\nAQID\n-----END OTHER-----"] {
         assert (try der(std.bytes.of_str("$cert$extra"))).is_err()
+    }
+}
+
+test "authorization requires explicit success and the original chain in both locations" {
+    assert approved(1,0)
+    assert !approved(0,0) && !approved(1,1) && !approved(0,1) && !approved(2,0)
+    provide { std.sys.Host } {
+        let tmp=std.r#test.TempDir.with_prefix("signer-approval")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let profile="${std.r#test.TempDir.path(tmp)}/profile"
+        let staged="${std.r#test.TempDir.path(tmp)}/staged"
+        let original=std.bytes.of_str("-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n")
+        let changed=std.bytes.of_str("-----BEGIN CERTIFICATE-----\nYg==\n-----END CERTIFICATE-----\n")
+        std.sys.Fs.write(profile,original)?
+        std.sys.Fs.write(staged,original)?
+        let saved=chain(profile)?
+        unchanged_chain(profile,staged,saved)?
+        for path in [profile.clone(),staged.clone()] {
+            std.sys.Fs.write(path,changed)?
+            assert (try unchanged_chain(profile,staged,saved)).is_err()
+            std.sys.Fs.write(path,original)?
+        }
+        std.sys.Fs.write(profile,changed)?
+        std.sys.Fs.write(staged,changed)?
+        assert (try unchanged_chain(profile,staged,saved)).is_err()
     }
 }
 

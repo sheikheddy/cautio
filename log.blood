@@ -45,9 +45,8 @@ priv fn overlapping_dirs(a: str, b: str) -> bool {
 
 priv fn log_openssl(move args: Vec<str>, operation: str) -> str
     needs { std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
-    let cmd = helper_command("openssl", "CAUTIO_OPENSSL")?
-    cmd.args = move args
-    helper_output(cmd, 1048576, "OpenSSL $operation")?
+    let tool = resolve_helper(.OpenSSL)?
+    helper_output(tool, "", move args, "OpenSSL $operation")?
 }
 
 // Give OpenSSL a file reference only. The passphrase stays in a separately
@@ -186,7 +185,7 @@ priv fn log_count(anchor: str, expected: str) -> u64 fails { std.sys.IoError } {
 }
 
 priv fn log_read(paths: LogPaths, tmp: str, expected: str) -> LogHead
-    needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    needs { CmsLoader, CmsApi, std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     private_dir(paths.trust)?
     let cert = "${paths.trust}/signer.pem"
     let _ = trusted_file(cert)?
@@ -211,20 +210,29 @@ priv fn log_read(paths: LogPaths, tmp: str, expected: str) -> LogHead
             fail check_error("expected exactly the numbered .p7m files through trusted HEAD")
         }
     }
-    let head = LogHead { count: 0, hash: "genesis", manifest: "" }
-    for i in 0..count {
-        let n = i + 1
-        let raw = std.sys.Fs.read_regular_bounded_nofollow("${paths.dir}/$n.p7m", 65536)?
-        // Authenticate exactly the bytes hashed, even if the log is replaced.
-        std.sys.Fs.write_atomic("$tmp/entry.p7m", raw.view_of())?
-        let text = log_verify_entry("$tmp/pinned.pem", tmp, n)?
-        let manifest = log_payload(text, paths.root_id, head)?
-        head = LogHead { count: n, hash: log_hash(raw.view_of()), manifest }
+    let tool = resolve_helper(.OpenSSL)?
+    let head = if cms_library(tool)? is .Some(path) {
+        replay_library(tool, path, pin.view_of(), paths, count)?
+    } else {
+        let head = LogHead { count: 0, hash: "genesis", manifest: "" }
+        for i in 0..count {
+            let n = i + 1
+            let raw = std.sys.Fs.read_regular_bounded_nofollow("${paths.dir}/$n.p7m", 65536)?
+            // Authenticate exactly the bytes hashed, even if the log is replaced.
+            std.sys.Fs.write_atomic("$tmp/entry.p7m", raw.view_of())?
+            let text = log_verify_entry("$tmp/pinned.pem", tmp, n)?
+            let manifest = log_payload(text, paths.root_id, head)?
+            head = LogHead { count: n, hash: log_hash(raw.view_of()), manifest }
+        }
+        head
     }
     if !std.bytes.eq(anchor.view_of(), log_checkpoint(head)) {
         fail check_error("log differs from trusted HEAD (rollback or interrupted append)")
     }
     if expected != "" && expected != head.hash { fail check_error("log differs from CAUTIO_EXPECT_HEAD") }
+    if !std.bytes.eq(pin.view_of(), std.sys.Fs.read_regular_bounded_nofollow("$tmp/pinned.pem", 16384)?.view_of()) {
+        fail check_error("staged certificate changed during verification")
+    }
     check_anchors(paths, head, pin.view_of())?
     head
 }
@@ -242,7 +250,7 @@ priv fn log_create(dir: str, name: str, bytes: [u8]) needs { std.sys.Fs } fails 
 // before extending it. An interruption between the two durable writes fails
 // closed on the next check, never implicitly adopting an unanchored suffix.
 priv fn log_write(paths: LogPaths, tmp: str, action: LogAction, digest: str, expected: str, passfile: str) -> LogHead
-    needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    needs { CmsLoader, CmsApi, std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let init = action is .Init
     if !init && !(action is .Append) && !(action is .Reviewed { .. }) { fail check_error("expected a log update") }
     let old = if init {
@@ -264,9 +272,10 @@ priv fn log_write(paths: LogPaths, tmp: str, action: LogAction, digest: str, exp
     let pinned = std.sys.Fs.read_regular_bounded_nofollow(cert, 16384)?
     log_sign(LogSigningPaths { signer, work: tmp, passfile }, content)?
     let n = old.count + 1
-    // Publish the bytes saved before validation, only if the staged entry still matches.
+    // Publish only the entry and certificate captured before validation.
     let raw = std.sys.Fs.read_regular_bounded_nofollow("$tmp/entry.p7m", 65536)?
     if log_verify_entry(cert, tmp, n)? != content ||
+       !std.bytes.eq(pinned.view_of(), std.sys.Fs.read_regular_bounded_nofollow(cert, 16384)?.view_of()) ||
        !std.bytes.eq(raw.view_of(), std.sys.Fs.read_regular_bounded_nofollow("$tmp/entry.p7m", 65536)?.view_of()) {
         fail check_error("signing self-check failed")
     }
@@ -275,10 +284,9 @@ priv fn log_write(paths: LogPaths, tmp: str, action: LogAction, digest: str, exp
         std.sys.Fs.create_dir_mode(paths.trust, 448u32)?
         private_dir(paths.dir)?
         private_dir(paths.trust)?
-        for name in ["signer.pem", "key.pem"] {
-            let data = std.sys.Fs.read_regular_bounded_nofollow("$tmp/$name", 16384)?
-            log_create(paths.trust, name, data.view_of())?
-        }
+        let key = std.sys.Fs.read_regular_bounded_nofollow("$tmp/key.pem", 16384)?
+        log_create(paths.trust, "signer.pem", pinned.view_of())?
+        log_create(paths.trust, "key.pem", key.view_of())?
     } else { check_anchors(paths, old, pinned.view_of())? }
     log_create(paths.dir, "$n.p7m", raw.view_of())?
     let head = LogHead { count: n, hash: log_hash(raw.view_of()), manifest: digest.clone() }
@@ -286,8 +294,8 @@ priv fn log_write(paths: LogPaths, tmp: str, action: LogAction, digest: str, exp
     head
 }
 
-priv fn signed_log(root: str, log: str, action: LogAction, digest: str) -> str
-    needs { std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn signed_log(root: str, log: str, action: LogAction, digest: str, plain: bool) -> str
+    needs { CmsLoader, CmsApi, std.os.Libc, std.sys.Fs, DarwinAccess, std.sys.Env, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let pin = std.sys.Env.var("CAUTIO_EXPECT_HEAD")
     if pin is .Some(value) && (action is .Init || value.len() != 64 || !std.enc.is_lower_hex(value)) {
         fail check_error("CAUTIO_EXPECT_HEAD requires a saved SHA-256 fingerprint and an existing log")
@@ -303,6 +311,14 @@ priv fn signed_log(root: str, log: str, action: LogAction, digest: str) -> str
     }
     let root_id = log_hash(root)
     let paths = LogPaths { dir, trust: "$trust/$root_id", root_id: root_id.clone() }
+    let reading = action is .Verify || action is .Preflight || action is .Receipt { .. }
+    let passfile = if reading { "" } else { log_passphrase(root, paths.dir, trust)? }
+    if action is .Init && passfile == "" && !plain {
+        fail check_error("set CAUTIO_LOG_PASSPHRASE_FILE or explicitly request --unencrypted-key")
+    }
+    if plain && (!(action is .Init) || passfile != "") {
+        fail check_error("--unencrypted-key requires --init-log without CAUTIO_LOG_PASSPHRASE_FILE")
+    }
     if action is .Init && !std.sys.Fs.exists(trust)? { std.sys.Fs.create_dir_mode(trust, 448u32)? }
     private_dir(trust)?
     let work = if action is .Init { std.r#test.TempDir.new_in(trust, "cautio-keygen")? }
@@ -310,17 +326,16 @@ priv fn signed_log(root: str, log: str, action: LogAction, digest: str) -> str
     defer std.r#test.TempDir.close_quiet(move work)
     let tmp = std.r#test.TempDir.path(work)
     private_dir(tmp)?
-    if action is .Verify || action is .Preflight || action is .Receipt { .. } {
+    if reading {
         let head = log_read(paths, tmp, expected)?
         if action is .Preflight { return log_preview(root_id, head, digest, std.sys.Clock.wall().ns / 1000000)? }
         if head.manifest != digest { fail check_error("data differs from signed entry ${head.count}") }
         if action is .Receipt { out, development } {
             let receipt = ReceiptPaths { root, log: paths.dir, trust, out }
-            return write_receipt(head, receipt, tmp, development)?
+            return write_receipt(head, paths, receipt, tmp, development)?
         }
         return "Verified index, sources and ${head.count} signed entries. HEAD ${head.hash}\n"
     }
-    let passfile = log_passphrase(root, paths.dir, trust)?
     let head = std.sys.Fs.with_lock("$trust/$root_id.lock", .ExclusiveNonBlocking, || {
         log_write(paths, tmp, action, digest, expected, passfile)?
     })?
@@ -355,46 +370,61 @@ test "signed log: signed payload must match this root, position and predecessor"
 }
 
 test "signed log: public verification, wrong key, modified entry, rollback and external pin" {
-    provide { std.sys.Clock.Live, DarwinAccess, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
-        let scratch = std.r#test.TempDir.with_prefix("cautio-log")?
-        defer std.r#test.TempDir.close_quiet(move scratch)
-        let tmp = std.r#test.TempDir.path(scratch)
-        let paths = LogPaths { dir: "$tmp/log", trust: "$tmp/trust", root_id: log_hash("library") }
-        let a = log_hash("first state")
-        let b = log_hash("second state")
-        let first = log_write(paths, tmp, .Init, a, "", "")?
-        // The signed content commits to the inventory without publishing its paths.
-        let payload = log_verify_entry("$tmp/trust/signer.pem", tmp, 1)?
-        assert payload == "cautio-log-v1\nroot-sha256 ${paths.root_id}\nsequence 1\nprevious-sha256 genesis\nmanifest-sha256 $a\n"
-        let cert = log_openssl(["x509", "-in", "$tmp/trust/signer.pem", "-noout", "-text"], "inspect certificate")?
-        assert cert.contains("secp384r1") && cert.contains("ecdsa-with-SHA384")
-        let cms = log_openssl(["cms", "-cmsout", "-inform", "DER", "-in", "$tmp/log/1.p7m", "-print"], "inspect signature")?
-        assert cms.contains("ecdsa-with-SHA384")
-        assert first.count == 1 && log_read(paths, tmp, first.hash)?.manifest == a
-        assert (try log_write(paths, tmp, .Init, b, "", "")).is_err()
-        assert (try log_write(paths, tmp, .Append, b, log_hash("wrong pin"), "")).is_err()
-        let next = log_write(paths, tmp, .Append, b, first.hash, "")?
-        assert next.count == 2 && log_read(paths, tmp, next.hash)?.manifest == b
-        assert (try log_read(paths, tmp, first.hash)).is_err()
-        let entry = "$tmp/log/1.p7m"
-        let original = std.sys.Fs.read(entry)?
-        let edited = std.sys.Fs.read(entry)?
-        let last = edited.len() - 1
-        edited[last] ^= 1
-        std.sys.Fs.write_atomic(entry, edited.view_of())?
-        assert (try log_read(paths, tmp, "")).is_err()
-        assert (try log_write(paths, tmp, .Append, a, "", "")).is_err()
-        assert !std.sys.Fs.exists("$tmp/log/3.p7m")?
-        std.sys.Fs.write_atomic(entry, original.view_of())?
-        std.sys.Fs.remove("$tmp/trust/key.pem")?
-        assert log_read(paths, tmp, "")?.hash == next.hash
-        std.sys.Fs.remove("$tmp/log/2.p7m")?
-        assert (try log_read(paths, tmp, "")).is_err()
-        std.sys.Fs.write_atomic("$tmp/trust/HEAD", log_checkpoint(first))?
-        assert (try log_read(paths, tmp, next.hash)).is_err()
-        assert log_read(paths, tmp, first.hash)?.manifest == a
-        log_keygen(tmp, "")?
-        std.sys.Fs.rename("$tmp/signer.pem", "$tmp/trust/signer.pem")?
-        assert (try log_read(paths, tmp, "")).is_err()
+    provide { std.Unsafe } {
+        provide { CmsLoader, CmsApi, std.sys.Clock.Live, DarwinAccess, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+            let scratch = std.r#test.TempDir.with_prefix("cautio-log")?
+            defer std.r#test.TempDir.close_quiet(move scratch)
+            let tmp = std.r#test.TempDir.path(scratch)
+            let paths = LogPaths { dir: "$tmp/log", trust: "$tmp/trust", root_id: log_hash("library") }
+            let a = log_hash("first state")
+            let b = log_hash("second state")
+            let first = log_write(paths, tmp, .Init, a, "", "")?
+            // The signed content commits to the inventory without publishing its paths.
+            let payload = log_verify_entry("$tmp/trust/signer.pem", tmp, 1)?
+            assert payload == "cautio-log-v1\nroot-sha256 ${paths.root_id}\nsequence 1\nprevious-sha256 genesis\nmanifest-sha256 $a\n"
+            let cert = log_openssl(["x509", "-in", "$tmp/trust/signer.pem", "-noout", "-text"], "inspect certificate")?
+            assert cert.contains("secp384r1") && cert.contains("ecdsa-with-SHA384")
+            let cms = log_openssl(["cms", "-cmsout", "-inform", "DER", "-in", "$tmp/log/1.p7m", "-print"], "inspect signature")?
+            assert cms.contains("ecdsa-with-SHA384")
+            // The normal library path verifies directly from the bounded input.
+            std.sys.Fs.remove("$tmp/entry.p7m")?
+            assert first.count == 1 && log_read(paths, tmp, first.hash)?.manifest == a
+            if cms_library(resolve_helper(.OpenSSL)?)?.is_some() {
+                assert !std.sys.Fs.exists("$tmp/entry.p7m")?
+            }
+            assert (try log_write(paths, tmp, .Init, b, "", "")).is_err()
+            assert (try log_write(paths, tmp, .Append, b, log_hash("wrong pin"), "")).is_err()
+            let next = log_write(paths, tmp, .Append, b, first.hash, "")?
+            assert next.count == 2 && log_read(paths, tmp, next.hash)?.manifest == b
+            assert (try log_read(paths, tmp, first.hash)).is_err()
+            let second_bytes = std.sys.Fs.read("$tmp/log/2.p7m")?
+            let entry = "$tmp/log/1.p7m"
+            let original = std.sys.Fs.read(entry)?
+            let edited = std.sys.Fs.read(entry)?
+            let last = edited.len() - 1
+            edited[last] ^= 1
+            std.sys.Fs.write_atomic(entry, edited.view_of())?
+            assert (try log_read(paths, tmp, "")).is_err()
+            assert (try log_write(paths, tmp, .Append, a, "", "")).is_err()
+            // An attacker cannot make a bad signature valid by restating HEAD.
+            let bad = LogHead { count: 1, hash: log_hash(edited.view_of()), manifest: a.clone() }
+            std.sys.Fs.write_atomic("$tmp/trust/HEAD", log_checkpoint(bad))?
+            std.sys.Fs.remove("$tmp/log/2.p7m")?
+            assert (try log_read(paths, tmp, bad.hash)).is_err()
+            std.sys.Fs.write_atomic("$tmp/trust/HEAD", log_checkpoint(next))?
+            std.sys.Fs.write_atomic("$tmp/log/2.p7m", second_bytes.view_of())?
+            assert !std.sys.Fs.exists("$tmp/log/3.p7m")?
+            std.sys.Fs.write_atomic(entry, original.view_of())?
+            std.sys.Fs.remove("$tmp/trust/key.pem")?
+            assert log_read(paths, tmp, "")?.hash == next.hash
+            std.sys.Fs.remove("$tmp/log/2.p7m")?
+            assert (try log_read(paths, tmp, "")).is_err()
+            std.sys.Fs.write_atomic("$tmp/trust/HEAD", log_checkpoint(first))?
+            assert (try log_read(paths, tmp, next.hash)).is_err()
+            assert log_read(paths, tmp, first.hash)?.manifest == a
+            log_keygen(tmp, "")?
+            std.sys.Fs.rename("$tmp/signer.pem", "$tmp/trust/signer.pem")?
+            assert (try log_read(paths, tmp, "")).is_err()
+        }
     }
 }
