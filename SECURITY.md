@@ -1,10 +1,8 @@
 # Security and conformance reporting
 
-Cautio’s reporting contact is [@sheikheddy](https://github.com/sheikheddy) (`30148602+sheikheddy@users.noreply.github.com`). GitHub uses this address for attribution. Email sent there will not reach the maintainer.
+[Report a vulnerability privately on GitHub](https://github.com/sheikheddy/cautio/security/advisories/new). Use this form for suspected security or privacy problems, including conformance issues that could affect the integrity of a verification result. Sign in to GitHub to submit your report directly to the maintainers.
 
-## Request a private channel
-
-[Open a contact request](https://github.com/sheikheddy/cautio/issues/new?title=Private%20contact%20request) with the text “Please provide a private reporting channel.” The request is public. Leave out the issue description, contact details, attachments and any indication of the affected feature. Wait for the maintainer to arrange a private channel before sending a report.
+Keep sensitive details out of public issues. For a non-sensitive conformance question, [open an issue](https://github.com/sheikheddy/cautio/issues/new).
 
 ## What to send privately
 
