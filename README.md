@@ -2,6 +2,8 @@
 
 A local, read-only terminal viewer and full-text search tool in Blood for **ArchiveBox** libraries and **any local folder of saved web pages or documents** (SingleFile `.html`, `.pdf`, `.md`, `.txt`). Named for *cautio usufructuaria* (*Digest* 7.9.1): search and draw fruit from saved text while enforcing preservation of the underlying archive.
 
+**Security and conformance reports** go to [@sheikheddy](https://github.com/sheikheddy). [Request a private reporting channel](SECURITY.md) before sharing any details.
+
 Search titles, paths/URLs, timestamps, and tags as you type. Queries of at least three characters also search full extracted page and PDF text via SQLite FTS5 trigrams. Regex search (`-r` / `--regex`, inline `/pattern/` or `/pattern/i`, or `Ctrl+R` in the picker) runs Blood's linear-time `regex` engine with Russ Cox-style FTS5 trigram prefiltering and streaming fallback. `Enter` prints the local snapshot or `file://` URL.
 
 No ArchiveBox required: run `./cautio ~/Downloads` (or bare `./cautio` when `~/archivebox` is not present) and `cautio` automatically builds and updates a private trigram index under `~/.cache/cautio/` without touching a single file in your folder, then opens the interactive picker.
